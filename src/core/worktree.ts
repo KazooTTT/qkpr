@@ -138,14 +138,25 @@ function registerExclude(cwd: string, worktreePath: string): void {
     return
 
   const excludePath = join(gitDir, 'info', 'exclude')
-  const top = getToplevel(cwd) ?? cwd
-  const relative = worktreePath.startsWith(`${top}/`)
-    ? worktreePath.slice(top.length + 1).replace(/\/+$/, '')
-    : worktreePath
+
+  // 归一化：macOS 下 getToplevel 经 git 解析后可能是 /private/var/...，而传入的
+  // worktreePath 仍是 /var/...（未解符号链接）。不归一化会让下面的 startsWith 失败，
+  // relative 退化成绝对路径，split('/')[0] 得到空串，最终写出一个 "//" 条目。
+  const top = realpathOr(getToplevel(cwd) ?? cwd)
+  const target = realpathOr(worktreePath)
+
+  const relative = target.startsWith(`${top}/`)
+    ? target.slice(top.length + 1).replace(/\/+$/, '')
+    : target.replace(/^\/+/, '')
+
+  // 无法得出有意义的相对目录时直接放弃，避免写出垃圾条目
+  const segment = relative.split('/').filter(Boolean)[0]
+  if (!segment)
+    return
 
   try {
     mkdirSync(dirname(excludePath), { recursive: true })
-    const entry = `/${relative.split('/')[0]}/`
+    const entry = `/${segment}/`
     const existing = existsSync(excludePath)
       ? readFileSync(excludePath, 'utf8')
       : ''
@@ -155,6 +166,16 @@ function registerExclude(cwd: string, worktreePath: string): void {
   }
   catch {
     // exclude 只是便利措施，失败不应阻断主流程
+  }
+}
+
+/** realpath，失败时回退到原值 */
+function realpathOr(path: string): string {
+  try {
+    return realpathSync(path)
+  }
+  catch {
+    return path
   }
 }
 

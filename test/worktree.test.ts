@@ -181,6 +181,30 @@ describe('createMergeWorktree', () => {
     const exclude = readFileSync(join(r.cwd, '.git', 'info', 'exclude'), 'utf8')
     expect(exclude).toContain('.worktrees')
   })
+
+  it('writes a valid exclude entry when the cwd goes through a symlink', () => {
+    const r = repo()
+
+    // 复现 macOS /tmp -> /private/tmp、/var -> /private/var 的情形：
+    // git 报的是物理路径，而进程 cwd 是逻辑路径。不归一化就会算出空相对路径，
+    // 最终在 exclude 里写出一条垃圾 "//"。
+    const linkDir = join(r.root, 'link')
+    execFileSync('ln', ['-s', r.cwd, linkDir])
+
+    const result = createMergeWorktree({
+      cwd: linkDir,
+      mergeBranch: 'merge/feat-x-to-main',
+      base: 'origin/main',
+      path: join(linkDir, '.worktrees', 'merge-feat-x-to-main'),
+    })
+
+    expect(result.ok).toBe(true)
+
+    const exclude = readFileSync(join(r.cwd, '.git', 'info', 'exclude'), 'utf8')
+    expect(exclude).toContain('.worktrees')
+    // 关键断言：不能出现空段条目
+    expect(exclude.split('\n').filter(l => l.trim())).not.toContain('//')
+  })
 })
 
 describe('mergeInWorktree', () => {
