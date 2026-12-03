@@ -31,7 +31,8 @@
     "qkpr": "./dist/index.mjs"
   },
   "files": [
-    "dist"
+    "dist",
+    "skills"
   ],
   "scripts": {
     "build": "tsdown",

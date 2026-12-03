@@ -13,6 +13,14 @@
 
 ## 安装
 
+不需要安装，直接用 `npx`（推荐，永远是最新版）：
+
+```bash
+npx qkpr@latest --help
+```
+
+也可以全局安装：
+
 ```bash
 # 使用 npm
 npm install -g qkpr
@@ -23,6 +31,52 @@ pnpm add -g qkpr
 # 使用 yarn
 yarn global add qkpr
 ```
+
+## 给 AI Agent 用
+
+qkpr 支持完全非交互的使用方式。**给 agent 的调用模板**：
+
+```bash
+# 纯查询：不建分支、不建 worktree、不改 HEAD、不 push、不开浏览器
+npx qkpr@latest pr main --json --no-push
+
+# 在独立 worktree 里预演冲突（当前工作区完全不动）
+npx qkpr@latest pr main --json --no-push --worktree
+
+# 只检测冲突，零副作用，有冲突时 exit 5
+npx qkpr@latest pr main --json --no-push --check
+
+# 列分支（含是否已推送）
+npx qkpr@latest branches --json
+```
+
+`--json` 模式下 stdout 只有 JSON，人类日志走 stderr。用退出码判断结果，不要解析文本。
+
+### 安装 skill
+
+qkpr 自带一份 agent skill 说明，可以直接装到你自己的 skills 目录：
+
+```bash
+# 写到 ~/.config/alma/skills/qkpr/SKILL.md
+npx qkpr@latest skill
+
+# 只打印到 stdout（方便 pipe 到别处）
+npx qkpr@latest skill --print
+
+# 指定目录
+npx qkpr@latest skill --dir ~/.claude/skills/qkpr
+```
+
+### 退出码
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 2 | 用法错误（未知 flag） |
+| 3 | 非交互下缺少必须的确认（比如没给 target） |
+| 4 | 前置条件不满足（非仓库 / 无 remote / 分支不存在） |
+| 5 | 检测到冲突 |
+| 6 | worktree 有问题（脏目录 / 无法创建或删除） |
 
 ## 使用方法
 
