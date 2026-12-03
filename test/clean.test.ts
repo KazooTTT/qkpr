@@ -11,8 +11,10 @@ it('prunes stale remote branches, fetches tags, and preserves local-only tags an
   const git = (...args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   try {
     process.chdir(root)
-    git('init', '--bare', 'remote.git')
-    git('init', 'source')
+    // --template= 避免继承用户全局 init.templateDir 里的 commit-msg hook
+    // （它要求 [scope] 前缀，会让任意 message 的 commit 失败）
+    git('init', '--bare', '--template=', 'remote.git')
+    git('init', '--template=', 'source')
     process.chdir(join(root, 'source'))
     git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
     git('remote', 'add', 'origin', join(root, 'remote.git'))

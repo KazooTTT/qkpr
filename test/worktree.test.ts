@@ -1,0 +1,298 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import { createMergeWorktree, mergeInWorktree, removeMergeWorktree, resolveWorktreePath } from '../src/core/worktree'
+
+interface Repo {
+  root: string
+  cwd: string
+  git: (...args: string[]) => string
+}
+
+function setup(): Repo {
+  const root = mkdtempSync(join(tmpdir(), 'qkpr-wt-'))
+  const cwd = join(root, 'repo')
+  execFileSync('git', ['init', '--quiet', '--bare', '--template=', join(root, 'remote.git')], { stdio: ['ignore', 'pipe', 'pipe'] })
+  execFileSync('git', ['init', '--quiet', '--template=', cwd], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.com')
+  writeFileSync(join(cwd, 'a.txt'), 'a\n')
+  git('add', '.')
+  git('commit', '--quiet', '-m', 'initial')
+  git('branch', '-M', 'main')
+  git('remote', 'add', 'origin', join(root, 'remote.git'))
+  git('push', '--quiet', 'origin', 'main')
+
+  return { root, cwd, git }
+}
+
+const cleanup: Repo[] = []
+beforeEach(() => {
+  cleanup.length = 0
+})
+afterEach(() => {
+  while (cleanup.length) {
+    const r = cleanup.pop()!
+    try {
+      rmSync(r.root, { recursive: true, force: true })
+    }
+    catch {}
+  }
+})
+function repo(): Repo {
+  const r = setup()
+  cleanup.push(r)
+  return r
+}
+
+describe('resolveWorktreePath', () => {
+  it('uses an explicit path when given', () => {
+    const r = repo()
+
+    expect(resolveWorktreePath({ cwd: r.cwd, explicit: '/tmp/whatever' })).toBe('/tmp/whatever')
+  })
+
+  it('prefers an existing .worktrees directory inside the repo', () => {
+    const r = repo()
+    execFileSync('mkdir', ['-p', join(r.cwd, '.worktrees')])
+
+    const path = resolveWorktreePath({ cwd: r.cwd, branch: 'merge/a-to-b' })
+
+    expect(path).toBe(join(realpathSync(r.cwd), '.worktrees', 'merge-a-to-b'))
+  })
+
+  it('falls back to <repo>/../worktrees/<repoName> when that convention exists', () => {
+    const r = repo()
+    const outer = join(r.root, 'worktrees')
+    execFileSync('mkdir', ['-p', join(outer, 'repo')])
+
+    const path = resolveWorktreePath({ cwd: r.cwd, branch: 'merge/a-to-b' })
+
+    expect(path).toBe(join(realpathSync(outer), 'repo', 'merge-a-to-b'))
+  })
+
+  it('defaults to <repo>/.worktrees when no convention exists', () => {
+    const r = repo()
+
+    const path = resolveWorktreePath({ cwd: r.cwd, branch: 'merge/a-to-b' })
+
+    expect(path).toBe(join(realpathSync(r.cwd), '.worktrees', 'merge-a-to-b'))
+  })
+
+  it('sanitises slashes in the branch name', () => {
+    const r = repo()
+
+    const path = resolveWorktreePath({ cwd: r.cwd, branch: 'merge/feat-x-to-release-y' })
+
+    expect(path.endsWith(join('.worktrees', 'merge-feat-x-to-release-y'))).toBe(true)
+  })
+})
+
+describe('createMergeWorktree', () => {
+  it('creates a worktree based on origin/<target> without touching the main worktree', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    // 主 wt 留一个未提交改动，用来验证隔离性
+    writeFileSync(join(r.cwd, 'a.txt'), 'dirty main\n')
+    writeFileSync(join(r.cwd, 'untracked.txt'), 'x\n')
+
+    const statusBefore = r.git('status', '--porcelain')
+    const headBefore = r.git('rev-parse', 'HEAD')
+
+    const result = createMergeWorktree({
+      cwd: r.cwd,
+      mergeBranch: 'merge/feat-x-to-main',
+      base: 'origin/main',
+      path: join(r.root, 'wt-merge'),
+    })
+
+    expect(result).toMatchObject({ ok: true, reused: false })
+    // 主 wt 完全没被动过
+    expect(r.git('status', '--porcelain')).toBe(statusBefore)
+    expect(r.git('rev-parse', 'HEAD')).toBe(headBefore)
+    // 新 wt 存在且在该 merge 分支上
+    expect(existsSync(join(r.root, 'wt-merge', 'a.txt'))).toBe(true)
+    const wtBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: join(r.root, 'wt-merge'),
+      encoding: 'utf8',
+    }).trim()
+    expect(wtBranch).toBe('merge/feat-x-to-main')
+  })
+
+  it('reuses a worktree that already holds the merge branch', () => {
+    const r = repo()
+    const existing = join(r.root, 'wt-existing')
+    execFileSync('git', ['worktree', 'add', '--quiet', '-b', 'merge/feat-x-to-main', existing, 'origin/main'], {
+      cwd: r.cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    const result = createMergeWorktree({
+      cwd: r.cwd,
+      mergeBranch: 'merge/feat-x-to-main',
+      base: 'origin/main',
+      path: join(r.root, 'wt-new'),
+    })
+
+    expect(result).toMatchObject({ ok: true, reused: true })
+    expect(realpathSync((result as { path: string }).path)).toBe(realpathSync(existing))
+    expect(existsSync(join(r.root, 'wt-new'))).toBe(false)
+  })
+
+  it('recreates a stale branch that exists but is not checked out anywhere', () => {
+    const r = repo()
+    // 一个陈旧 merge 分支，指向旧 commit
+    r.git('branch', 'merge/feat-x-to-main', 'HEAD')
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'main')
+
+    const result = createMergeWorktree({
+      cwd: r.cwd,
+      mergeBranch: 'merge/feat-x-to-main',
+      base: 'origin/main',
+      path: join(r.root, 'wt-merge'),
+    })
+
+    expect(result).toMatchObject({ ok: true, reused: false })
+    // 分支被重建到 base 上，而不是保留旧的 HEAD
+    const wtHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: join(r.root, 'wt-merge'), encoding: 'utf8' }).trim()
+    const baseHead = r.git('rev-parse', 'origin/main')
+    expect(wtHead).toBe(baseHead)
+  })
+
+  it('writes the worktree path into .git/info/exclude', () => {
+    const r = repo()
+
+    createMergeWorktree({
+      cwd: r.cwd,
+      mergeBranch: 'merge/feat-x-to-main',
+      base: 'origin/main',
+      path: join(r.cwd, '.worktrees', 'merge-feat-x-to-main'),
+    })
+
+    const exclude = readFileSync(join(r.cwd, '.git', 'info', 'exclude'), 'utf8')
+    expect(exclude).toContain('.worktrees')
+  })
+})
+
+describe('mergeInWorktree', () => {
+  /**
+   * 造两个**分叉**的分支：feat/x 与 main 各自从初始 commit 前进。
+   * 关键：source 不能是 target 的后代，否则 merge 会 fast-forward，测不出冲突。
+   */
+  function diverge(srcEdit: { file: string, content: string }, tgtEdit: { file: string, content: string }): Repo {
+    const r = repo()
+    // 从初始 commit（也就是 origin/main 的起点）拉出 source 分支
+    r.git('checkout', '--quiet', '-b', 'feat/x', 'HEAD')
+    writeFileSync(join(r.cwd, srcEdit.file), `${srcEdit.content}\n`)
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'source change')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+
+    // main 从自己的起点前进
+    r.git('checkout', '--quiet', 'main')
+    writeFileSync(join(r.cwd, tgtEdit.file), `${tgtEdit.content}\n`)
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'target change')
+    r.git('push', '--quiet', 'origin', 'main')
+    return r
+  }
+
+  it('merges cleanly and reports success', () => {
+    // 各改各的文件 → 不冲突
+    const r = diverge({ file: 'b.txt', content: 'from-feat' }, { file: 'c.txt', content: 'from-main' })
+
+    const wtPath = join(r.root, 'wt-merge')
+    createMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', base: 'origin/main', path: wtPath })
+
+    const result = mergeInWorktree({ path: wtPath, branch: 'feat/x' })
+
+    expect(result).toMatchObject({ ok: true })
+    expect(existsSync(join(wtPath, 'b.txt'))).toBe(true)
+    expect(existsSync(join(wtPath, 'c.txt'))).toBe(true)
+  })
+
+  it('reports CONFLICT with file details and leaves markers in the worktree', () => {
+    // 同改 a.txt → 真冲突
+    const r = diverge({ file: 'a.txt', content: 'from-feat' }, { file: 'a.txt', content: 'from-main' })
+
+    const wtPath = join(r.root, 'wt-merge')
+    createMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', base: 'origin/main', path: wtPath })
+
+    const result = mergeInWorktree({ path: wtPath, branch: 'feat/x' })
+
+    expect(result).toMatchObject({ ok: false, code: 'CONFLICT' })
+    expect((result as { files: string[] }).files).toContain('a.txt')
+    // 冲突标记留在新 wt 里，主 wt 不受影响
+    expect(readFileSync(join(wtPath, 'a.txt'), 'utf8')).toContain('<<<<<<<')
+    expect(readFileSync(join(r.cwd, 'a.txt'), 'utf8')).not.toContain('<<<<<<<')
+  })
+
+  it('does not leave the main worktree in a merging state after a conflict', () => {
+    const r = diverge({ file: 'a.txt', content: 'from-feat' }, { file: 'a.txt', content: 'from-main' })
+
+    const wtPath = join(r.root, 'wt-merge')
+    createMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', base: 'origin/main', path: wtPath })
+    mergeInWorktree({ path: wtPath, branch: 'feat/x' })
+
+    expect(existsSync(join(r.cwd, '.git', 'MERGE_HEAD'))).toBe(false)
+  })
+})
+
+describe('removeMergeWorktree', () => {
+  it('removes the worktree directory and its branch', () => {
+    const r = repo()
+    const wtPath = join(r.root, 'wt-merge')
+    createMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', base: 'origin/main', path: wtPath })
+
+    const result = removeMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', path: wtPath })
+
+    expect(result).toMatchObject({ ok: true })
+    expect(existsSync(wtPath)).toBe(false)
+    const branches = r.git('for-each-ref', '--format=%(refname:short)', 'refs/heads').split('\n')
+    expect(branches).not.toContain('merge/feat-x-to-main')
+  })
+
+  it('refuses to discard uncommitted changes without force', () => {
+    const r = repo()
+    const wtPath = join(r.root, 'wt-merge')
+    createMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', base: 'origin/main', path: wtPath })
+    writeFileSync(join(wtPath, 'a.txt'), 'uncommitted\n')
+
+    const result = removeMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', path: wtPath })
+
+    expect(result).toMatchObject({ ok: false })
+    expect(existsSync(wtPath)).toBe(true)
+  })
+
+  it('discards uncommitted changes when force is set', () => {
+    const r = repo()
+    const wtPath = join(r.root, 'wt-merge')
+    createMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', base: 'origin/main', path: wtPath })
+    writeFileSync(join(wtPath, 'a.txt'), 'uncommitted\n')
+
+    const result = removeMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', path: wtPath, force: true })
+
+    expect(result).toMatchObject({ ok: true })
+    expect(existsSync(wtPath)).toBe(false)
+  })
+
+  it('can remove a branch that git refuses to delete while a worktree holds it', () => {
+    const r = repo()
+    const wtPath = join(r.root, 'wt-merge')
+    createMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', base: 'origin/main', path: wtPath })
+
+    // 直接 git branch -D 会失败（B3）
+    expect(() => r.git('branch', '-D', 'merge/feat-x-to-main')).toThrow()
+
+    expect(removeMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', path: wtPath }).ok).toBe(true)
+  })
+})

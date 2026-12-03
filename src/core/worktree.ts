@@ -1,0 +1,286 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+import {
+  findWorktreeForBranch,
+  getCommonGitDir,
+  getRepoName,
+  getToplevel,
+  listWorktrees,
+  refExists,
+  runGit,
+} from './git.js'
+
+/**
+ * worktree 生命周期管理。
+ *
+ * 目标：在独立目录里做 merge 预演，当前工作区**一个字节都不动**。
+ * 这同时消灭了旧实现的 `reset --hard` 丢改动问题（新目录必定干净）。
+ */
+
+export interface CreateWorktreeInput {
+  cwd: string
+  mergeBranch: string
+  base: string
+  path: string
+}
+
+export interface CreateWorktreeResult {
+  ok: true
+  path: string
+  reused: boolean
+}
+
+export interface WorktreeFailure {
+  ok: false
+  code: 'WORKTREE_FAILED' | 'WORKTREE_OCCUPIED'
+  message: string
+  hint?: string
+}
+
+function sanitizeBranch(branch: string): string {
+  return branch.replace(/[^\w.-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '')
+}
+
+/**
+ * 解析 worktree 目标路径。
+ *
+ * 顺序：
+ * 1. 显式传入
+ * 2. config 的 worktreeRoot（由调用方拼好传进 explicit）
+ * 3. 已有约定：<repo>/.worktrees/
+ * 4. 已有约定：<repo>/../worktrees/<repoName>/
+ * 5. 兜底：<repo>/.worktrees/
+ */
+export function resolveWorktreePath(input: {
+  cwd: string
+  explicit?: string
+  branch?: string
+  root?: string
+}): string {
+  const { cwd, explicit, branch, root } = input
+  if (explicit)
+    return explicit
+
+  const name = sanitizeBranch(branch ?? 'merge')
+  const top = getToplevel(cwd) ?? cwd
+  const repoName = getRepoName(cwd)
+
+  if (root)
+    return join(root, repoName, name)
+
+  const inRepo = join(top, '.worktrees')
+  if (existsSync(inRepo))
+    return join(inRepo, name)
+
+  // <repo>/../worktrees/<repoName>/
+  const sibling = join(dirname(top), 'worktrees', repoName)
+  if (existsSync(sibling))
+    return join(sibling, name)
+
+  return join(inRepo, name)
+}
+
+/**
+ * 创建（或复用）merge worktree。
+ *
+ * 三种情形：
+ * 1. merge 分支已被某个 worktree 占用 → 复用该路径，不新建、不 reset。
+ * 2. 分支存在但无 worktree → 先删分支再基于 base 重建（保证 base 干净）。
+ * 3. 分支不存在 → 直接 `worktree add -b`。
+ */
+export function createMergeWorktree(input: CreateWorktreeInput): CreateWorktreeResult | WorktreeFailure {
+  const { cwd, mergeBranch, base, path } = input
+
+  // 情形 1：已被占用 → 复用
+  const occupied = findWorktreeForBranch(mergeBranch, cwd)
+  if (occupied)
+    return { ok: true, path: realpathSync(occupied.path), reused: true }
+
+  // 情形 2：分支存在但没被占用 → 删掉重建
+  if (refExists(`refs/heads/${mergeBranch}`, cwd)) {
+    const del = runGit(['branch', '-D', mergeBranch], cwd)
+    if (!del.ok) {
+      return {
+        ok: false,
+        code: 'WORKTREE_FAILED',
+        message: `Could not remove stale branch '${mergeBranch}': ${del.stderr}`,
+      }
+    }
+  }
+
+  mkdirSync(dirname(path), { recursive: true })
+
+  const add = runGit(['worktree', 'add', '-b', mergeBranch, path, base], cwd)
+  if (!add.ok) {
+    return {
+      ok: false,
+      code: 'WORKTREE_FAILED',
+      message: `Could not create worktree at '${path}': ${add.stderr}`,
+      hint: 'Check that the path is writable and the branch base exists.',
+    }
+  }
+
+  registerExclude(cwd, path)
+
+  return { ok: true, path: realpathSync(path), reused: false }
+}
+
+/**
+ * 把 worktree 路径写入 .git/info/exclude。
+ *
+ * 用 info/exclude 而不是 .gitignore：只对本地生效，不会进入任何 commit，
+ * 因此不会污染仓库的版本历史。
+ */
+function registerExclude(cwd: string, worktreePath: string): void {
+  const gitDir = getCommonGitDir(cwd)
+  if (!gitDir)
+    return
+
+  const excludePath = join(gitDir, 'info', 'exclude')
+  const top = getToplevel(cwd) ?? cwd
+  const relative = worktreePath.startsWith(`${top}/`)
+    ? worktreePath.slice(top.length + 1).replace(/\/+$/, '')
+    : worktreePath
+
+  try {
+    mkdirSync(dirname(excludePath), { recursive: true })
+    const entry = `/${relative.split('/')[0]}/`
+    const existing = existsSync(excludePath)
+      ? readFileSync(excludePath, 'utf8')
+      : ''
+    if (existing.split('\n').some((line: string) => line.trim() === entry))
+      return
+    appendFileSync(excludePath, `${existing.endsWith('\n') || !existing ? '' : '\n'}${entry}\n`)
+  }
+  catch {
+    // exclude 只是便利措施，失败不应阻断主流程
+  }
+}
+
+export interface MergeInWorktreeInput {
+  path: string
+  branch: string
+}
+
+export type MergeInWorktreeResult
+  = | { ok: true }
+    | { ok: false, code: 'CONFLICT', files: string[], message: string }
+    | { ok: false, code: 'GIT_FAILED', message: string }
+
+/**
+ * 在指定 worktree 内 merge 一个分支。
+ * 冲突时**保留冲突标记**（这正是 worktree 的价值：可以慢悠悠地解）。
+ */
+export function mergeInWorktree(input: MergeInWorktreeInput): MergeInWorktreeResult {
+  const { path, branch } = input
+
+  const merge = runGit(['merge', '--no-edit', branch], path)
+  if (merge.ok)
+    return { ok: true }
+
+  const files = runGit(['diff', '--name-only', '--diff-filter=U'], path)
+  if (files.ok && files.stdout) {
+    return {
+      ok: false,
+      code: 'CONFLICT',
+      files: files.stdout.split('\n').map(f => f.trim()).filter(Boolean),
+      message: `Merge conflict in ${path}`,
+    }
+  }
+
+  return {
+    ok: false,
+    code: 'GIT_FAILED',
+    message: merge.stderr || 'git merge failed without conflict markers',
+  }
+}
+
+/**
+ * 零副作用的冲突检测：`git merge-tree --write-tree <base> <source>`。
+ *
+ * 不创建 worktree、不碰工作区、不改 HEAD，退出码 0=干净 / 1=冲突。
+ * 用于 `qkpr pr --check`。
+ */
+export function detectConflict(input: { cwd: string, base: string, source: string }): { conflict: boolean, files: string[] } {
+  const { cwd, base, source } = input
+  const out = runGit(['merge-tree', '--write-tree', base, source], cwd)
+
+  if (out.ok)
+    return { conflict: false, files: [] }
+
+  // 冲突输出里每个冲突文件出现三行（stage 1/2/3）
+  const files = new Set<string>()
+  for (const line of `${out.stdout}\n${out.stderr}`.split('\n')) {
+    const match = line.match(/^\d{6} [\da-f]+ [123]\t(.+)$/)
+    if (match)
+      files.add(match[1])
+  }
+
+  return { conflict: true, files: [...files] }
+}
+
+export interface RemoveWorktreeInput {
+  cwd: string
+  mergeBranch: string
+  path?: string
+  force?: boolean
+}
+
+export type RemoveWorktreeResult
+  = | { ok: true }
+    | { ok: false, code: 'DIRTY_WORKTREE' | 'WORKTREE_FAILED', message: string, hint?: string }
+
+/**
+ * 移除 worktree 并删除其 merge 分支。
+ *
+ * 必须先移除 worktree 再删分支——git 拒绝删除被 worktree 占用的分支（B3）。
+ */
+export function removeMergeWorktree(input: RemoveWorktreeInput): RemoveWorktreeResult {
+  const { cwd, mergeBranch, force = false } = input
+
+  const occupied = findWorktreeForBranch(mergeBranch, cwd)
+  const targetPath = input.path ?? occupied?.path
+
+  if (targetPath && existsSync(targetPath)) {
+    const args = ['worktree', 'remove', targetPath]
+    if (force)
+      args.push('--force')
+    const remove = runGit(args, cwd)
+
+    if (!remove.ok) {
+      return {
+        ok: false,
+        code: 'DIRTY_WORKTREE',
+        message: `Could not remove worktree at '${targetPath}': ${remove.stderr}`,
+        hint: 'It has uncommitted changes. Re-run with --force to discard them.',
+      }
+    }
+  }
+  else {
+    // 目录已经不在了，但 git 的 worktree 元数据可能还在
+    if (occupied)
+      runGit(['worktree', 'remove', '--force', occupied.path], cwd)
+    runGit(['worktree', 'prune'], cwd)
+  }
+
+  if (refExists(`refs/heads/${mergeBranch}`, cwd)) {
+    const del = runGit(['branch', '-D', mergeBranch], cwd)
+    if (!del.ok) {
+      return {
+        ok: false,
+        code: 'WORKTREE_FAILED',
+        message: `Could not delete branch '${mergeBranch}': ${del.stderr}`,
+      }
+    }
+  }
+
+  return { ok: true }
+}
+
+/** 列出所有 merge/ 前缀的 worktree，供 `qkpr worktree list` / `clean` */
+export function listMergeWorktrees(cwd = process.cwd()): Array<{ path: string, branch: string }> {
+  return listWorktrees(cwd)
+    .filter(w => w.branch !== null && w.branch.startsWith('merge/'))
+    .map(w => ({ path: w.path, branch: w.branch as string }))
+}

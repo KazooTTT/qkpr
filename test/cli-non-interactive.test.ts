@@ -1,0 +1,473 @@
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+
+/**
+ * 端到端：跑真实 CLI 入口，stdin 强制为 /dev/null（非 TTY）。
+ *
+ * 这些用例是"AI / 脚本可用性"的合同——它们断言退出码、JSON 结构、
+ * 以及"绝不静默成功"这条不变量。
+ */
+
+const REPO_ROOT = join(__dirname, '..')
+const ENTRY = join(REPO_ROOT, 'src', 'index.ts')
+const TSX = join(REPO_ROOT, 'node_modules', '.bin', 'tsx')
+
+interface Repo {
+  root: string
+  cwd: string
+  git: (...args: string[]) => string
+}
+
+const cleanup: Repo[] = []
+
+function setup(): Repo {
+  const root = mkdtempSync(join(tmpdir(), 'qkpr-cli-'))
+  const cwd = join(root, 'repo')
+  execFileSync('git', ['init', '--quiet', '--bare', '--template=', join(root, 'remote.git')], { stdio: ['ignore', 'pipe', 'pipe'] })
+  execFileSync('git', ['init', '--quiet', '--template=', cwd], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.com')
+  writeFileSync(join(cwd, 'a.txt'), 'a\n')
+  git('add', '.')
+  git('commit', '--quiet', '-m', 'initial')
+  git('branch', '-M', 'main')
+  git('remote', 'add', 'origin', 'git@github.com:KazooTTT/demo.git')
+  git('remote', 'set-url', '--push', 'origin', join(root, 'remote.git'))
+
+  return { root, cwd, git }
+}
+
+function repo(): Repo {
+  const r = setup()
+  cleanup.push(r)
+  return r
+}
+
+interface RunResult {
+  status: number | null
+  stdout: string
+  stderr: string
+}
+
+/** 以非 TTY 方式运行 CLI */
+function run(cwd: string, args: string[], env: Record<string, string> = {}): RunResult {
+  const result = spawnSync(TSX, [ENTRY, ...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'], // stdin 直接关闭 → 等价于 /dev/null
+    env: {
+      ...process.env,
+      // 关掉更新检查，避免测试依赖网络
+      QKPR_SKIP_UPDATE_CHECK: '1',
+      // 禁止落到真实剪贴板 / 浏览器
+      QKPR_NON_INTERACTIVE: '1',
+      ...env,
+    },
+    timeout: 60_000,
+  })
+  return {
+    status: result.status,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+  }
+}
+
+beforeAll(() => {
+  if (!existsSync(TSX))
+    throw new Error(`tsx not found at ${TSX}`)
+})
+
+beforeEach(() => {
+  cleanup.length = 0
+})
+
+afterEach(() => {
+  while (cleanup.length) {
+    const r = cleanup.pop()!
+    try {
+      rmSync(r.root, { recursive: true, force: true })
+    }
+    catch {}
+  }
+})
+
+/** 从本地 bare remote 刷新 origin/* refs（origin 的 fetch URL 是假 GitHub 地址） */
+function refreshRemote(r: Repo, ...branches: string[]): void {
+  const bare = join(r.root, 'remote.git')
+  for (const branch of branches) {
+    execFileSync('git', ['fetch', '--quiet', bare, `refs/heads/${branch}:refs/remotes/origin/${branch}`], {
+      cwd: r.cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  }
+}
+
+function parseJson<T = any>(stdout: string): T {
+  try {
+    return JSON.parse(stdout)
+  }
+  catch (err) {
+    throw new Error(`stdout is not valid JSON:\n---\n${stdout}\n---\n${String(err)}`)
+  }
+}
+
+/** ANSI 转义序列 */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[\\d;]*[a-z]`, 'gi')
+
+describe('qkpr pr --json（非 TTY）', () => {
+  it('never hangs and never exits 0 without doing work when target is missing', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+
+    const out = run(r.cwd, ['pr', '--json', '--no-push'])
+
+    // 修复前：exit=0，静默什么都没做
+    expect(out.status).toBe(3)
+    const json = parseJson(out.stdout)
+    expect(json).toMatchObject({ ok: false, code: 'CONFIRMATION_REQUIRED' })
+  })
+
+  it('exits 4 with TARGET_NOT_FOUND for an unknown target, without entering a prompt', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+
+    const out = run(r.cwd, ['pr', 'no-such-branch', '--json', '--no-push'])
+
+    expect(out.status).toBe(4)
+    const json = parseJson(out.stdout)
+    expect(json).toMatchObject({ ok: false, code: 'TARGET_NOT_FOUND' })
+    // 修复前会打印 "Falling back to interactive selection" 并卡在菜单
+    expect(out.stdout + out.stderr).not.toContain('Select target branch')
+  })
+
+  it('exits 4 with BRANCH_NOT_PUSHED when --no-push and the branch is absent on origin', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push'])
+
+    expect(out.status).toBe(4)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: false, code: 'BRANCH_NOT_PUSHED' })
+  })
+
+  it('succeeds with a parseable JSON payload and exit 0', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'feat: add thing')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push'])
+
+    expect(out.status).toBe(0)
+    const json = parseJson(out.stdout)
+    expect(json).toMatchObject({
+      ok: true,
+      source: 'feat/x',
+      target: 'main',
+      url: 'https://github.com/KazooTTT/demo/compare/main...feat/x',
+      mergeBranchName: 'merge/feat-x-to-main',
+    })
+    expect(json.commits).toContain('- feat: add thing')
+  })
+
+  it('does not create any worktree or branch for a plain --json query', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'feat: add thing')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+
+    const branchesBefore = r.git('for-each-ref', '--format=%(refname:short)', 'refs/heads')
+    const worktreesBefore = r.git('worktree', 'list', '--porcelain')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push'])
+
+    expect(out.status).toBe(0)
+    const json = parseJson(out.stdout)
+    // 纯查询：没有 merge-branch / createWorktree / mergeInWorktree 步骤
+    expect(json.steps.map((s: any) => s.kind)).toEqual([])
+    expect(json.worktreePath).toBeUndefined()
+    // 仓库状态没被动过
+    expect(r.git('for-each-ref', '--format=%(refname:short)', 'refs/heads')).toBe(branchesBefore)
+    expect(r.git('worktree', 'list', '--porcelain')).toBe(worktreesBefore)
+  })
+
+  it('emits no ANSI escapes on stdout in --json mode', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push'])
+
+    expect(out.stdout.replace(ANSI, '')).toBe(out.stdout)
+    expect(out.stdout).not.toContain('🚀')
+    expect(out.stdout).not.toContain('╔')
+  })
+
+  it('does not touch the clipboard, browser or remote in --json --no-push mode', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    const remoteRefsBefore = execFileSync('git', ['for-each-ref', '--format=%(refname)'], {
+      cwd: join(r.root, 'remote.git'),
+      encoding: 'utf8',
+    })
+    const headBefore = r.git('rev-parse', 'HEAD')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push'])
+
+    expect(out.status).toBe(0)
+    expect(out.stdout + out.stderr).not.toContain('Opening PR page')
+    expect(out.stdout + out.stderr).not.toContain('copied to clipboard')
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)'], {
+      cwd: join(r.root, 'remote.git'),
+      encoding: 'utf8',
+    })).toBe(remoteRefsBefore)
+    expect(r.git('rev-parse', 'HEAD')).toBe(headBefore)
+  })
+})
+
+describe('qkpr pr --dry-run', () => {
+  it('prints the plan and performs no step', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    r.git('push', '--quiet', 'origin', 'main')
+    refreshRemote(r, 'main', 'feat/x')
+
+    const branchesBefore = r.git('for-each-ref', '--format=%(refname:short)', 'refs/heads')
+    const worktreesBefore = r.git('worktree', 'list', '--porcelain')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--dry-run', '--worktree', '--merge-branch'])
+
+    expect(out.status).toBe(0)
+    const json = parseJson(out.stdout)
+    expect(json.ok).toBe(true)
+    expect(json.dryRun).toBe(true)
+    expect(json.steps.map((s: any) => s.kind)).toContain('createWorktree')
+    // 计划里的步骤都没有真正执行
+    expect(r.git('for-each-ref', '--format=%(refname:short)', 'refs/heads')).toBe(branchesBefore)
+    expect(r.git('worktree', 'list', '--porcelain')).toBe(worktreesBefore)
+  })
+})
+
+describe('qkpr pr --worktree（非 TTY，端到端）', () => {
+  it('creates an isolated worktree and leaves the current worktree untouched', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    writeFileSync(join(r.cwd, 'b.txt'), 'b\n')
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'feat: add b')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    r.git('push', '--quiet', 'origin', 'main')
+    refreshRemote(r, 'main', 'feat/x')
+    // 未提交改动 + 未跟踪文件
+    writeFileSync(join(r.cwd, 'a.txt'), 'dirty\n')
+    writeFileSync(join(r.cwd, 'untracked.txt'), 'x\n')
+
+    const dirtyBefore = r.git('status', '--porcelain')
+    const headBefore = r.git('rev-parse', 'HEAD')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--worktree', '--merge-branch'])
+
+    expect(out.status).toBe(0)
+    const json = parseJson(out.stdout)
+    expect(json.ok).toBe(true)
+    const wtStep = json.steps.find((s: any) => s.kind === 'createWorktree')
+    expect(wtStep).toBeTruthy()
+    expect(wtStep.base).toBe('origin/main')
+
+    // 主工作区一个字都没动
+    expect(r.git('status', '--porcelain')).toBe(dirtyBefore)
+    expect(r.git('rev-parse', 'HEAD')).toBe(headBefore)
+    expect(readFileSync(join(r.cwd, 'a.txt'), 'utf8')).toBe('dirty\n')
+
+    // 隔离目录真的建出来了
+    expect(existsSync(join(wtStep.path, 'a.txt'))).toBe(true)
+  })
+
+  it('exits 5 when the merge preview hits a conflict', () => {
+    const r = repo()
+    r.git('push', '--quiet', 'origin', 'main')
+    // source 与 target 改同一行
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    writeFileSync(join(r.cwd, 'a.txt'), 'from-feat\n')
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'feat change')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    r.git('checkout', '--quiet', 'main')
+    writeFileSync(join(r.cwd, 'a.txt'), 'from-main\n')
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'main change')
+    r.git('push', '--quiet', 'origin', 'main')
+    refreshRemote(r, 'main', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'feat/x', 'main', '--json', '--no-push', '--worktree', '--merge-branch'])
+
+    expect(out.status).toBe(5)
+    const json = parseJson(out.stdout)
+    expect(json).toMatchObject({ ok: false, code: 'CONFLICT' })
+    // 主工作区没有被卷进 merge
+    expect(readFileSync(join(r.cwd, 'a.txt'), 'utf8')).toBe('from-main\n')
+    expect(existsSync(join(r.cwd, '.git', 'MERGE_HEAD'))).toBe(false)
+  })
+})
+
+describe('qkpr pr --check', () => {
+  it('leaves no trace after a clean check', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    writeFileSync(join(r.cwd, 'b.txt'), 'b\n')
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'add b')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    r.git('push', '--quiet', 'origin', 'main')
+    refreshRemote(r, 'main', 'feat/x')
+
+    const branchesBefore = r.git('for-each-ref', '--format=%(refname:short)', 'refs/heads')
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--check'])
+
+    expect(out.status).toBe(0)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: true, conflict: false })
+    expect(r.git('for-each-ref', '--format=%(refname:short)', 'refs/heads')).toBe(branchesBefore)
+    expect(r.git('worktree', 'list', '--porcelain').split('worktree ').length).toBe(2)
+  })
+})
+
+describe('qkpr pr --check 冲突退出码', () => {
+  it('exits 5 when --check detects a conflict', () => {
+    const r = repo()
+    r.git('push', '--quiet', 'origin', 'main')
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    writeFileSync(join(r.cwd, 'a.txt'), 'from-feat\n')
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'feat change')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    r.git('checkout', '--quiet', 'main')
+    writeFileSync(join(r.cwd, 'a.txt'), 'from-main\n')
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'main change')
+    r.git('push', '--quiet', 'origin', 'main')
+    refreshRemote(r, 'main', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'feat/x', 'main', '--json', '--no-push', '--check'])
+
+    expect(out.status).toBe(5)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: true, conflict: true })
+  })
+})
+
+describe('qkpr branches --json', () => {
+  it('lists branches with their pushed state', () => {
+    const r = repo()
+    r.git('push', '--quiet', 'origin', 'main')
+    refreshRemote(r, 'main')
+    r.git('branch', 'feat/local-only')
+
+    const out = run(r.cwd, ['branches', '--json'])
+
+    expect(out.status).toBe(0)
+    const json = parseJson(out.stdout)
+    expect(json.ok).toBe(true)
+    expect(json.branches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'main', pushed: true }),
+        expect.objectContaining({ name: 'feat/local-only', pushed: false }),
+      ]),
+    )
+  })
+})
+
+describe('qkpr worktree list --json', () => {
+  it('lists worktrees with branch and path', () => {
+    const r = repo()
+
+    const out = run(r.cwd, ['worktree', 'list', '--json'])
+
+    expect(out.status).toBe(0)
+    const json = parseJson(out.stdout)
+    expect(json.ok).toBe(true)
+    expect(json.worktrees).toHaveLength(1)
+    expect(json.worktrees[0]).toMatchObject({ branch: 'main' })
+  })
+})
+
+describe('退出码协议', () => {
+  it('exits 4 outside a git repository instead of 0', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qkpr-nogit-'))
+    cleanup.push({ root, cwd: root, git: () => '' })
+
+    const out = run(root, ['pr', 'main', '--json', '--no-push'])
+
+    expect(out.status).toBe(4)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: false, code: 'NOT_A_REPO' })
+  })
+
+  it('exits 2 on an unknown flag', () => {
+    const r = repo()
+
+    const out = run(r.cwd, ['pr', '--nonsense-flag'])
+
+    expect(out.status).toBe(2)
+  })
+
+  it('prints help to stdout with exit 0 for --help', () => {
+    const r = repo()
+
+    const out = run(r.cwd, ['--help'])
+
+    expect(out.status).toBe(0)
+    expect(out.stdout).toContain('qkpr')
+  })
+})
+
+describe('非 --json 模式的输出卫生（C4）', () => {
+  it('keeps human log off stdout in --json mode', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push'])
+
+    // stdout 必须是纯净的 JSON，没有 banner / 进度
+    expect(() => JSON.parse(out.stdout)).not.toThrow()
+    expect(out.stderr).toContain('Current Repository') // 人类日志落到 stderr
+  })
+})
+
+describe('qkpr skill', () => {
+  it('prints the bundled SKILL.md to stdout', () => {
+    const r = repo()
+
+    const out = run(r.cwd, ['skill', '--print'])
+
+    expect(out.status).toBe(0)
+    expect(out.stdout).toContain('name: qkpr')
+    expect(out.stdout).toContain('--no-push')
+    expect(out.stdout).toContain('npx qkpr@latest')
+  })
+
+  it('writes SKILL.md into an explicit directory', () => {
+    const r = repo()
+    const target = join(r.root, 'skills-out')
+
+    const out = run(r.cwd, ['skill', '--dir', target, '--json'])
+
+    expect(out.status).toBe(0)
+    const json = parseJson(out.stdout)
+    expect(json).toMatchObject({ ok: true, path: join(target, 'SKILL.md') })
+    expect(readFileSync(join(target, 'SKILL.md'), 'utf8')).toContain('name: qkpr')
+  })
+})
