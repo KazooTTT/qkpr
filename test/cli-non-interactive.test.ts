@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 /**
@@ -13,7 +13,25 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 const REPO_ROOT = join(__dirname, '..')
 const ENTRY = join(REPO_ROOT, 'src', 'index.ts')
-const TSX = join(REPO_ROOT, 'node_modules', '.bin', 'tsx')
+
+/**
+ * 跨平台地定位 tsx 的 JS 入口。
+ *
+ * 不能直接 spawn `node_modules/.bin/tsx`：Windows 上那是个 .cmd 包装脚本，
+ * spawnSync 执行无扩展名文件会直接失败（status 为 null），19 个用例全挂。
+ * 用当前 node 可执行文件跑 tsx 的 cli.mjs 在三个平台上都成立。
+ */
+function resolveTsxCli(): string {
+  // 沿着符号链接找到真实包路径，避免写死 .pnpm 目录
+  const pkgJson = execFileSync(
+    process.execPath,
+    ['-p', 'require.resolve("tsx/package.json")'],
+    { cwd: REPO_ROOT, encoding: 'utf8' },
+  ).trim()
+  return join(dirname(pkgJson), 'dist', 'cli.mjs')
+}
+
+const TSX_CLI = resolveTsxCli()
 
 interface Repo {
   root: string
@@ -57,7 +75,7 @@ interface RunResult {
 
 /** 以非 TTY 方式运行 CLI */
 function run(cwd: string, args: string[], env: Record<string, string> = {}): RunResult {
-  const result = spawnSync(TSX, [ENTRY, ...args], {
+  const result = spawnSync(process.execPath, [TSX_CLI, ENTRY, ...args], {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'], // stdin 直接关闭 → 等价于 /dev/null
@@ -79,8 +97,8 @@ function run(cwd: string, args: string[], env: Record<string, string> = {}): Run
 }
 
 beforeAll(() => {
-  if (!existsSync(TSX))
-    throw new Error(`tsx not found at ${TSX}`)
+  if (!existsSync(TSX_CLI))
+    throw new Error(`tsx cli not found at ${TSX_CLI}`)
 })
 
 beforeEach(() => {

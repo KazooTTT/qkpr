@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -182,14 +182,16 @@ describe('createMergeWorktree', () => {
     expect(exclude).toContain('.worktrees')
   })
 
-  it('writes a valid exclude entry when the cwd goes through a symlink', () => {
+  // Windows 上创建目录符号链接需要管理员权限或开发者模式，CI 里没有。
+  // 该用例针对的是 POSIX 的 /var -> /private/var 情形，在 Windows 上跳过。
+  it.skipIf(process.platform === 'win32')('writes a valid exclude entry when the cwd goes through a symlink', () => {
     const r = repo()
 
     // 复现 macOS /tmp -> /private/tmp、/var -> /private/var 的情形：
     // git 报的是物理路径，而进程 cwd 是逻辑路径。不归一化就会算出空相对路径，
     // 最终在 exclude 里写出一条垃圾 "//"。
     const linkDir = join(r.root, 'link')
-    execFileSync('ln', ['-s', r.cwd, linkDir])
+    symlinkSync(r.cwd, linkDir, 'dir')
 
     const result = createMergeWorktree({
       cwd: linkDir,
