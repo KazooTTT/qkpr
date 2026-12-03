@@ -1,8 +1,8 @@
 import type { PRPlan } from '../src/core/plan'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildPRPlan } from '../src/core/pr-plan'
@@ -291,7 +291,8 @@ describe('buildPRPlan — worktree 步骤', () => {
     }) as PRPlan
 
     const create = plan.steps.find(s => s.kind === 'createWorktree')
-    expect(create).toMatchObject({ kind: 'createWorktree', path: realpathSync(existing), reuse: true })
+    expect(create).toMatchObject({ kind: 'createWorktree', reuse: true })
+    expect(samePath((create as { path: string }).path, existing)).toBe(true)
   })
 
   it('never emits checkoutInPlace in worktree mode', () => {
@@ -353,3 +354,21 @@ describe('buildPRPlan — 纯函数', () => {
     expect(buildPRPlan(input)).toEqual(buildPRPlan(input))
   })
 })
+
+/**
+ * 跨平台路径比较。
+ *
+ * Windows 上 realpathSync 可能返回 8.3 短名（RUNNER~1），而 git 返回长名，
+ * 两者指向同一目录但字符串不同。统一先 resolve 再归一化分隔符比较。
+ */
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string) => {
+    try {
+      return resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    }
+    catch {
+      return p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    }
+  }
+  return norm(a) === norm(b)
+}

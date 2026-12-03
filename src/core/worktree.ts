@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 
 import {
   findWorktreeForBranch,
@@ -139,19 +139,19 @@ function registerExclude(cwd: string, worktreePath: string): void {
 
   const excludePath = join(gitDir, 'info', 'exclude')
 
-  // 归一化：macOS 下 getToplevel 经 git 解析后可能是 /private/var/...，而传入的
-  // worktreePath 仍是 /var/...（未解符号链接）。不归一化会让下面的 startsWith 失败，
-  // relative 退化成绝对路径，split('/')[0] 得到空串，最终写出一个 "//" 条目。
-  const top = realpathOr(getToplevel(cwd) ?? cwd)
-  const target = realpathOr(worktreePath)
+  // 归一化：git 报的 toplevel 与调用方传入的路径常常不同形。
+  //   - macOS: /var/... vs /private/var/...（符号链接）
+  //   - Windows: C:\Users\... vs C:/Users/...（分隔符）
+  // 不归一化会让 startsWith 失败，相对路径退化成绝对路径，
+  // 最终在 exclude 里写出一条无效条目（"//" 或整条盘符路径）。
+  const top = normalizePath(realpathOr(getToplevel(cwd) ?? cwd))
+  const target = normalizePath(realpathOr(worktreePath))
 
-  const relative = target.startsWith(`${top}/`)
-    ? target.slice(top.length + 1).replace(/\/+$/, '')
-    : target.replace(/^\/+/, '')
+  const rel = pathRelative(top, target).replace(/\/+$/, '')
 
   // 无法得出有意义的相对目录时直接放弃，避免写出垃圾条目
-  const segment = relative.split('/').filter(Boolean)[0]
-  if (!segment)
+  const segment = rel.split('/').filter(Boolean)[0]
+  if (!segment || rel.startsWith('..'))
     return
 
   try {
@@ -166,6 +166,21 @@ function registerExclude(cwd: string, worktreePath: string): void {
   }
   catch {
     // exclude 只是便利措施，失败不应阻断主流程
+  }
+}
+
+/** 统一分隔符为 `/`，便于跨平台比较 */
+function normalizePath(input: string): string {
+  return input.replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+/** 以 `/` 语义求相对路径，失败时返回空串 */
+function pathRelative(from: string, to: string): string {
+  try {
+    return relative(from, to).replace(/\\/g, '/')
+  }
+  catch {
+    return ''
   }
 }
 

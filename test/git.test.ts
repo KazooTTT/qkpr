@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import {
@@ -214,7 +214,7 @@ describe('listWorktrees', () => {
 
     expect(worktrees).toHaveLength(1)
     expect(worktrees[0].branch).toBe('main')
-    expect(worktrees[0].path).toBe(realpath(cwd))
+    expect(samePath(worktrees[0].path, cwd)).toBe(true)
   })
 
   it('reports additional worktrees and their branches', () => {
@@ -227,7 +227,7 @@ describe('listWorktrees', () => {
 
     expect(worktrees).toHaveLength(2)
     expect(worktrees.map(w => w.branch).sort()).toEqual(['feat/wt', 'main'])
-    expect(worktrees.find(w => w.branch === 'feat/wt')?.path).toBe(realpath(wtPath))
+    expect(samePath(worktrees.find(w => w.branch === 'feat/wt')?.path ?? '', wtPath)).toBe(true)
   })
 
   it('reports a detached worktree with branch=null', () => {
@@ -236,7 +236,7 @@ describe('listWorktrees', () => {
     execFileSync('git', ['worktree', 'add', '--quiet', '--detach', wtPath, 'HEAD'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
 
     const worktrees = listWorktrees(cwd)
-    const detached = worktrees.find(w => realpath(w.path) === realpath(wtPath))
+    const detached = worktrees.find(w => samePath(w.path, wtPath))
 
     expect(detached?.branch).toBeNull()
     expect(detached?.head).toMatch(/^[\da-f]{40}$/)
@@ -257,6 +257,20 @@ describe('refExists', () => {
   })
 })
 
-function realpath(path: string): string {
-  return realpathSync(path)
+/**
+ * 跨平台路径比较。
+ *
+ * Windows 上 realpathSync 可能返回 8.3 短名（RUNNER~1），而 git 返回长名，
+ * 两者指向同一目录但字符串不同。统一先 resolve 再归一化分隔符比较。
+ */
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string) => {
+    try {
+      return resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    }
+    catch {
+      return p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    }
+  }
+  return norm(a) === norm(b)
 }

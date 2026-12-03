@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { createMergeWorktree, mergeInWorktree, removeMergeWorktree, resolveWorktreePath } from '../src/core/worktree'
@@ -64,7 +64,7 @@ describe('resolveWorktreePath', () => {
 
     const path = resolveWorktreePath({ cwd: r.cwd, branch: 'merge/a-to-b' })
 
-    expect(path).toBe(join(realpathSync(r.cwd), '.worktrees', 'merge-a-to-b'))
+    expect(samePath(path, join(r.cwd, '.worktrees', 'merge-a-to-b'))).toBe(true)
   })
 
   it('falls back to <repo>/../worktrees/<repoName> when that convention exists', () => {
@@ -74,7 +74,7 @@ describe('resolveWorktreePath', () => {
 
     const path = resolveWorktreePath({ cwd: r.cwd, branch: 'merge/a-to-b' })
 
-    expect(path).toBe(join(realpathSync(outer), 'repo', 'merge-a-to-b'))
+    expect(samePath(path, join(outer, 'repo', 'merge-a-to-b'))).toBe(true)
   })
 
   it('defaults to <repo>/.worktrees when no convention exists', () => {
@@ -82,7 +82,7 @@ describe('resolveWorktreePath', () => {
 
     const path = resolveWorktreePath({ cwd: r.cwd, branch: 'merge/a-to-b' })
 
-    expect(path).toBe(join(realpathSync(r.cwd), '.worktrees', 'merge-a-to-b'))
+    expect(samePath(path, join(r.cwd, '.worktrees', 'merge-a-to-b'))).toBe(true)
   })
 
   it('sanitises slashes in the branch name', () => {
@@ -142,7 +142,7 @@ describe('createMergeWorktree', () => {
     })
 
     expect(result).toMatchObject({ ok: true, reused: true })
-    expect(realpathSync((result as { path: string }).path)).toBe(realpathSync(existing))
+    expect(samePath((result as { path: string }).path, existing)).toBe(true)
     expect(existsSync(join(r.root, 'wt-new'))).toBe(false)
   })
 
@@ -322,3 +322,21 @@ describe('removeMergeWorktree', () => {
     expect(removeMergeWorktree({ cwd: r.cwd, mergeBranch: 'merge/feat-x-to-main', path: wtPath }).ok).toBe(true)
   })
 })
+
+/**
+ * 跨平台路径比较。
+ *
+ * Windows 上 realpathSync 可能返回 8.3 短名（RUNNER~1），而 git 返回长名，
+ * 两者指向同一目录但字符串不同。统一先 resolve 再归一化分隔符比较。
+ */
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string) => {
+    try {
+      return resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    }
+    catch {
+      return p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    }
+  }
+  return norm(a) === norm(b)
+}
