@@ -24,7 +24,7 @@ function createRepo(): { root: string, cwd: string, git: (...args: string[]) => 
   // macOS 的 /tmp 是 /private/tmp 的符号链接；git 报物理路径而进程可能持逻辑路径。
   // 先把 cwd 规范化成 realpath，让测试自始至终只用一个形态。
   mkdirSync(cwd, { recursive: true })
-  const realCwd = realpathSync(cwd)
+  const realCwd = realpathSync.native(cwd)
 
   execFileSync('git', ['init', '--quiet', '--template=', cwd], { stdio: ['ignore', 'pipe', 'pipe'] })
   const inRepo = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -269,11 +269,14 @@ describe('refExists', () => {
  */
 function samePath(a: string, b: string): boolean {
   const norm = (p: string) => {
-    // 先 realpath 消符号链接（macOS /var -> /private/var），
-    // 再 resolve 补全相对路径，最后统一分隔符与大小写（Windows）。
+    // 三步归一化，缺一不可：
+    // 1. realpathSync.native 展开符号链接，并把 Windows 的 8.3 短名
+    //    (RUNNER~1) 还原成长名 —— 普通 realpathSync 在 Windows 上有时保留短名。
+    // 2. resolve 兜底补全相对路径（路径还不存在时 native 会抛）。
+    // 3. 统一分隔符与大小写（Windows 不区分大小写）。
     let out = p
     try {
-      out = realpathSync(p)
+      out = realpathSync.native(p)
     }
     catch {
       try {

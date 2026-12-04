@@ -18,7 +18,7 @@ function setup(): Repo {
   // macOS 的 /tmp 是 /private/tmp 的符号链接；git 报物理路径而进程可能持逻辑路径。
   // 全程只用 realpath 形式，避免两个形态混用。
   mkdirSync(cwd, { recursive: true })
-  const realCwd = realpathSync(cwd)
+  const realCwd = realpathSync.native(cwd)
   execFileSync('git', ['init', '--quiet', '--bare', '--template=', join(root, 'remote.git')], { stdio: ['ignore', 'pipe', 'pipe'] })
   execFileSync('git', ['init', '--quiet', '--template=', cwd], { stdio: ['ignore', 'pipe', 'pipe'] })
   const git = (...args: string[]) =>
@@ -73,7 +73,7 @@ describe('resolveWorktreePath', () => {
 
   it('falls back to <repo>/../worktrees/<repoName> when that convention exists', () => {
     const r = repo()
-    const outer = join(realpathSync(r.root), 'worktrees')
+    const outer = join(realpathSync.native(r.root), 'worktrees')
     execFileSync('mkdir', ['-p', join(outer, 'repo')])
 
     const path = resolveWorktreePath({ cwd: r.cwd, branch: 'merge/a-to-b' })
@@ -335,11 +335,14 @@ describe('removeMergeWorktree', () => {
  */
 function samePath(a: string, b: string): boolean {
   const norm = (p: string) => {
-    // 先 realpath 消符号链接（macOS /var -> /private/var），
-    // 再 resolve 补全相对路径，最后统一分隔符与大小写（Windows）。
+    // 三步归一化，缺一不可：
+    // 1. realpathSync.native 展开符号链接，并把 Windows 的 8.3 短名
+    //    (RUNNER~1) 还原成长名 —— 普通 realpathSync 在 Windows 上有时保留短名。
+    // 2. resolve 兜底补全相对路径（路径还不存在时 native 会抛）。
+    // 3. 统一分隔符与大小写（Windows 不区分大小写）。
     let out = p
     try {
-      out = realpathSync(p)
+      out = realpathSync.native(p)
     }
     catch {
       try {

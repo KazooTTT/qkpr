@@ -47,7 +47,7 @@ function setup(): Repo {
   // macOS 的 /tmp 是 /private/tmp 的符号链接；git 报物理路径而进程可能持逻辑路径。
   // 全程只用 realpath 形式，避免两个形态混用。
   mkdirSync(cwd, { recursive: true })
-  const realCwd = realpathSync(cwd)
+  const realCwd = realpathSync.native(cwd)
   execFileSync('git', ['init', '--quiet', '--bare', '--template=', join(root, 'remote.git')], { stdio: ['ignore', 'pipe', 'pipe'] })
   execFileSync('git', ['init', '--quiet', '--template=', cwd], { stdio: ['ignore', 'pipe', 'pipe'] })
   const git = (...args: string[]) =>

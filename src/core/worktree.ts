@@ -3,7 +3,6 @@ import { dirname, join, relative } from 'node:path'
 
 import {
   findWorktreeForBranch,
-  getCommonGitDir,
   getRepoName,
   getToplevel,
   listWorktrees,
@@ -133,11 +132,13 @@ export function createMergeWorktree(input: CreateWorktreeInput): CreateWorktreeR
  * 因此不会污染仓库的版本历史。
  */
 function registerExclude(cwd: string, worktreePath: string): void {
-  const gitDir = getCommonGitDir(cwd)
-  if (!gitDir)
+  // 让 git 自己算 exclude 的绝对路径，而不是拿 --git-common-dir 再 join。
+  // Windows 上 --git-common-dir 可能返回 D:/... 正斜杠形式，与 join 的结果
+  // 混用会得到一个不存在的路径（ENOENT）；--git-path 由 git 直接吐出可直接
+  // 打开的文件路径，三个平台一致。
+  const excludePath = resolveGitPath(cwd, 'info/exclude')
+  if (!excludePath)
     return
-
-  const excludePath = join(gitDir, 'info', 'exclude')
 
   // 归一化：git 报的 toplevel 与调用方传入的路径常常不同形。
   //   - macOS: /var/... vs /private/var/...（符号链接）
@@ -167,6 +168,20 @@ function registerExclude(cwd: string, worktreePath: string): void {
   catch {
     // exclude 只是便利措施，失败不应阻断主流程
   }
+}
+
+/** 用 git 自己算某个 git 内部文件的绝对路径（跨平台安全） */
+function resolveGitPath(cwd: string, relPath: string): string | null {
+  const abs = runGit(['rev-parse', '--path-format=absolute', '--git-path', relPath], cwd)
+  if (abs.ok && abs.stdout)
+    return abs.stdout
+  // 老版本 git 不支持 --path-format
+  const rel = runGit(['rev-parse', '--git-path', relPath], cwd)
+  if (!rel.ok || !rel.stdout)
+    return null
+  return rel.stdout.startsWith('/') || /^[A-Z]:/i.test(rel.stdout)
+    ? rel.stdout
+    : join(cwd, rel.stdout)
 }
 
 /** 统一分隔符为 `/`，便于跨平台比较 */
