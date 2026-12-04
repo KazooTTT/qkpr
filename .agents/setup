@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+export CI=true
+
+printf 'Installing qkpr dependencies (Node %s)\n' "$(node --version)"
+# Let pnpm honor package.json's pin even if the orb's bundled version changes.
+time pnpm --config.manage-package-manager-versions=true install --frozen-lockfile
