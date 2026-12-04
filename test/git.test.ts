@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -21,18 +21,22 @@ import {
 function createRepo(): { root: string, cwd: string, git: (...args: string[]) => string } {
   const root = mkdtempSync(join(tmpdir(), 'qkpr-git-'))
   const cwd = join(root, 'repo')
+  // macOS 的 /tmp 是 /private/tmp 的符号链接；git 报物理路径而进程可能持逻辑路径。
+  // 先把 cwd 规范化成 realpath，让测试自始至终只用一个形态。
+  mkdirSync(cwd, { recursive: true })
+  const realCwd = realpathSync(cwd)
 
   execFileSync('git', ['init', '--quiet', '--template=', cwd], { stdio: ['ignore', 'pipe', 'pipe'] })
   const inRepo = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   inRepo('config', 'user.name', 'Test')
   inRepo('config', 'user.email', 'test@example.com')
 
-  writeFileSync(join(cwd, 'a.txt'), 'a\n')
+  writeFileSync(join(realCwd, 'a.txt'), 'a\n')
   inRepo('add', '.')
   inRepo('commit', '--quiet', '-m', 'initial')
   inRepo('branch', '-M', 'main')
 
-  return { root, cwd, git: inRepo }
+  return { root, cwd: realCwd, git: inRepo }
 }
 
 const cleanup: string[] = []
@@ -265,12 +269,19 @@ describe('refExists', () => {
  */
 function samePath(a: string, b: string): boolean {
   const norm = (p: string) => {
+    // 先 realpath 消符号链接（macOS /var -> /private/var），
+    // 再 resolve 补全相对路径，最后统一分隔符与大小写（Windows）。
+    let out = p
     try {
-      return resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+      out = realpathSync(p)
     }
     catch {
-      return p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+      try {
+        out = resolve(p)
+      }
+      catch {}
     }
+    return out.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
   }
   return norm(a) === norm(b)
 }

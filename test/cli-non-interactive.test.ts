@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -44,6 +44,10 @@ const cleanup: Repo[] = []
 function setup(): Repo {
   const root = mkdtempSync(join(tmpdir(), 'qkpr-cli-'))
   const cwd = join(root, 'repo')
+  // macOS 的 /tmp 是 /private/tmp 的符号链接；git 报物理路径而进程可能持逻辑路径。
+  // 全程只用 realpath 形式，避免两个形态混用。
+  mkdirSync(cwd, { recursive: true })
+  const realCwd = realpathSync(cwd)
   execFileSync('git', ['init', '--quiet', '--bare', '--template=', join(root, 'remote.git')], { stdio: ['ignore', 'pipe', 'pipe'] })
   execFileSync('git', ['init', '--quiet', '--template=', cwd], { stdio: ['ignore', 'pipe', 'pipe'] })
   const git = (...args: string[]) =>
@@ -58,7 +62,7 @@ function setup(): Repo {
   git('remote', 'add', 'origin', 'git@github.com:KazooTTT/demo.git')
   git('remote', 'set-url', '--push', 'origin', join(root, 'remote.git'))
 
-  return { root, cwd, git }
+  return { root, cwd: realCwd, git }
 }
 
 function repo(): Repo {

@@ -1,6 +1,6 @@
 import type { PRPlan } from '../src/core/plan'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -16,6 +16,10 @@ interface Repo {
 function setup(): Repo {
   const root = mkdtempSync(join(tmpdir(), 'qkpr-plan-'))
   const cwd = join(root, 'repo')
+  // macOS 的 /tmp 是 /private/tmp 的符号链接；git 报物理路径而进程可能持逻辑路径。
+  // 全程只用 realpath 形式，避免两个形态混用。
+  mkdirSync(cwd, { recursive: true })
+  const realCwd = realpathSync(cwd)
   execFileSync('git', ['init', '--quiet', '--bare', '--template=', join(root, 'remote.git')], { stdio: ['ignore', 'pipe', 'pipe'] })
   execFileSync('git', ['init', '--quiet', '--template=', cwd], { stdio: ['ignore', 'pipe', 'pipe'] })
   const git = (...args: string[]) =>
@@ -30,7 +34,7 @@ function setup(): Repo {
   // 用真实 URL 形状，避免 parseRemoteUrl 拒绝本地路径
   git('remote', 'add', 'origin', 'git@github.com:KazooTTT/demo.git')
 
-  return { root, cwd, git }
+  return { root, cwd: realCwd, git }
 }
 
 const cleanup: Repo[] = []
@@ -363,12 +367,19 @@ describe('buildPRPlan — 纯函数', () => {
  */
 function samePath(a: string, b: string): boolean {
   const norm = (p: string) => {
+    // 先 realpath 消符号链接（macOS /var -> /private/var），
+    // 再 resolve 补全相对路径，最后统一分隔符与大小写（Windows）。
+    let out = p
     try {
-      return resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+      out = realpathSync(p)
     }
     catch {
-      return p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+      try {
+        out = resolve(p)
+      }
+      catch {}
     }
+    return out.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
   }
   return norm(a) === norm(b)
 }
