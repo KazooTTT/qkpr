@@ -1,214 +1,241 @@
 ---
 name: qkpr
-description: Quick Pull Request CLI with AI-powered commit message generation. Use for creating GitHub/GitLab/Gitee pull requests, generating Angular-style commit messages, and creating semantic branch names.
-allowed-tools: Bash(qkpr:*), Bash(git:*)
+description: Create GitHub/GitLab/Gitee pull requests from the CLI without touching the working tree. Use when an agent needs to open a PR, build a PR description from commits, preview merge conflicts in isolation, or list branches. Supports fully non-interactive JSON output.
+allowed-tools: Bash(npx qkpr:*), Bash(qkpr:*), Bash(git:*)
 ---
 
-# qkpr - Quick Pull Request CLI
+# qkpr — Quick Pull Request CLI
 
-## Quick Start
+A PR helper that works **for humans interactively** and **for agents non-interactively**.
+The agent-safe path is always `--json --no-push` (pure query, zero side effects).
 
-```bash
-# Interactive menu (shows all options)
-qkpr
+---
 
-# Create a pull request
-qkpr pr
+## Install / Run
 
-# Generate AI commit message
-qkpr commit
-
-# Generate branch name
-qkpr branch
-```
-
-## Commands
-
-### Interactive Menu (Default)
-```bash
-qkpr
-```
-Shows an interactive menu with all available features:
-- 🔧 Create Pull Request
-- 🤖 Generate Commit Message
-- 🌿 Generate Branch Name
-- ⚙ Configure API Key
-- 🔧 Configure Model
-
-### Create Pull Request
-```bash
-# Interactive branch selection
-qkpr pr
-
-# Specify target branch directly
-qkpr pr main
-qkpr pr develop
-
-# Specify both source and target branches
-qkpr pr feature/source main
-
-# Search and select source, then target
-qkpr pr -s
-```
-
-**Features:**
-- Interactive branch selection with search
-- Protected branch highlighting (main, master)
-- Smart branch categorization by prefix (feat/, fix/, merge/, etc.)
-- Auto-generated PR description with commit summaries
-- Clipboard integration (copies PR description automatically)
-- Browser integration (opens PR comparison page)
-- Merge branch suggestion for conflict resolution
-- Multi-platform support (GitHub, GitLab, Gitee)
-
-### Generate Commit Message (AI-Powered)
-```bash
-qkpr commit
-```
-
-**Features:**
-- 🤖 Uses Google Gemini 2.0 Flash AI
-- 📝 Follows Angular commit message convention
-- 🌿 Suggests semantic branch names
-- 🔍 Analyzes staged changes (git diff --cached)
-- ✅ Interactive: choose to commit, copy, or regenerate
-- 🚀 Option to auto-push after commit
-
-#### First-time Setup for AI Features
-
-1. Get Gemini API Key from [Google AI Studio](https://aistudio.google.com/apikey)
-2. Configure API key:
+Prefer `npx` — no global install, always the latest published version:
 
 ```bash
-# Method 1: Use config command
-qkpr config
-
-# Method 2: Environment variable
-export QUICK_PR_GEMINI_API_KEY=your_api_key_here
-# or legacy variable name
-export GEMINI_API_KEY=your_api_key_here
+npx qkpr@latest --help
 ```
 
-#### Model Configuration
+Use a global install only if you call it very often:
 
 ```bash
-qkpr config:model
+npm i -g qkpr        # or: pnpm add -g qkpr
 ```
 
-Available models (as of 2025):
-- `gemini-2.5-pro` (latest pro)
-- `gemini-2.5-flash` (latest flash)
-- `gemini-2.0-flash` (default)
-- `gemini-2.0-flash-exp`
-- `gemini-flash-latest`
+> **Rule for agents:** always run via `npx qkpr@latest …`. Never assume a global `qkpr` exists.
 
-Or set via environment:
+---
+
+## THE ONE THING TO REMEMBER
+
+`--json` is a **pure query** unless you also pass `--merge-branch` / `--worktree`.
+It creates no branch, no worktree, and does not change HEAD.
+
 ```bash
-export QUICK_PR_GEMINI_MODEL=gemini-2.5-pro
+npx qkpr@latest pr main --json --no-push
 ```
 
-### Generate Branch Name
+Successful output (exit 0):
+
+```json
+{
+  "ok": true,
+  "source": "feat/x",
+  "target": "main",
+  "url": "https://github.com/OWNER/REPO/compare/main...feat/x",
+  "message": "### 🔧 PR: `feat/x` → `main`\n\n#### 📝 Commit Summary:\n- feat: add thing",
+  "commits": ["- feat: add thing"],
+  "mergeBranchName": "merge/feat-x-to-main",
+  "steps": [],
+  "warnings": [],
+  "dryRun": false
+}
+```
+
+Failure output (exit non-zero):
+
+```json
+{
+  "ok": false,
+  "code": "TARGET_NOT_FOUND",
+  "message": "Branch 'mian' not found.",
+  "hint": "Run `qkpr branches` to list available branches."
+}
+```
+
+---
+
+## Core Recipes
+
+### 1. Prepare a PR (no side effects)
+
 ```bash
-qkpr branch
+npx qkpr@latest pr <target> --json --no-push
 ```
 
-Generates a semantic branch name based on staged changes using AI.
+- `source` defaults to the current branch.
+- `target` is a positional argument. **There is no default** — omitting it is an error (exit 3), not a fallback to `main`.
+- Read `url` and `message` from the JSON. Post the PR yourself (e.g. `gh pr create`), or hand the URL to the user.
 
-### Configuration
+### 2. Explicit source and target
+
 ```bash
-# Configure API key
-qkpr config
-
-# Configure model
-qkpr config:model
+npx qkpr@latest pr feat/source release/target --json --no-push
 ```
 
-### Version & Help
+Positional semantics: one arg = target; two args = source then target.
+
+### 3. Preview merge conflicts in isolation
+
 ```bash
-qkpr --version    # or qkpr -v
-qkpr --help       # or qkpr -h
+npx qkpr@latest pr main --json --no-push --worktree
 ```
 
-## Workflow Examples
+Creates `merge/<source>-to-<target>` in a **separate git worktree** based on `origin/main`,
+then merges the source into it. The current checkout is left byte-for-byte untouched.
 
-### Example 1: Create a Pull Request
+```json
+{
+  "ok": true,
+  "steps": [
+    { "kind": "createWorktree", "path": "/repo/.worktrees/merge-feat-x-to-main", "base": "origin/main", "reuse": false },
+    { "kind": "mergeInWorktree", "path": "/repo/.worktrees/merge-feat-x-to-main", "branch": "feat/x" }
+  ],
+  "worktreePath": "/repo/.worktrees/merge-feat-x-to-main"
+}
+```
+
+On conflict it exits **5** with `code: "CONFLICT"` and `details.files`. The conflict markers
+stay inside the worktree so a human (or you) can resolve them there.
+
+### 4. Conflict check only — truly zero side effects
+
 ```bash
-# Make your changes
-git add .
-git commit -m "feat: add new feature"
-
-# Create PR with qkpr
-qkpr pr
-# Select target branch interactively
-# PR description copied to clipboard, browser opens automatically
+npx qkpr@latest pr main --json --no-push --check
 ```
 
-### Example 2: AI-Generated Commit Message
+Uses `git merge-tree`. Creates nothing, changes nothing.
+
+- clean → `{ "ok": true, "conflict": false }`, exit 0
+- conflicts → `{ "ok": true, "conflict": true, "conflictFiles": ["a.txt"] }`, exit **5**
+
+Use this in CI or before deciding whether a PR is mergeable.
+
+### 5. Inspect branches
+
 ```bash
-# Stage your changes
-git add .
-
-# Generate commit message with AI
-qkpr commit
-# Review the generated message
-# Choose to commit, copy, or regenerate
+npx qkpr@latest branches --json
 ```
 
-### Example 3: Complete Workflow with AI
+```json
+{
+  "ok": true,
+  "current": "feat/x",
+  "detached": false,
+  "remote": "git@github.com:OWNER/REPO.git",
+  "branches": [
+    { "name": "feat/x", "kind": "local", "pushed": true },
+    { "name": "feat/local-only", "kind": "local", "pushed": false }
+  ]
+}
+```
+
+Works in worktree-heavy repos (no `+` prefix pollution) and in detached HEAD.
+
+### 6. Clean up preview worktrees
+
 ```bash
-# Stage changes
-git add .
-
-# Generate commit and create branch name
-qkpr commit    # Generates message, suggests branch name
-qkpr branch    # Get semantic branch name suggestion
-
-# Commit and push
-git checkout -b suggested-branch-name
-git commit -m "generated message"
-git push
-
-# Create PR
-qkpr pr main
+npx qkpr@latest worktree list  --json
+npx qkpr@latest worktree clean --json [--force]
 ```
 
-## Commit Message Convention
+`clean` refuses to delete a worktree with uncommitted changes (exit 6) unless `--force`.
+It removes the worktree **before** the branch — plain `git branch -D` fails while a worktree holds it.
 
-qkpr follows Angular commit message format:
+---
 
+## Exit Codes
+
+Branch on the exit code, not on parsing prose.
+
+| Code | Meaning | Typical cause |
+|---|---|---|
+| 0 | Success | — |
+| 1 | Unclassified error | unexpected failure |
+| 2 | Usage error | unknown flag, bad argument |
+| 3 | Confirmation required | running non-interactively without a needed value |
+| 4 | Precondition failed | not a repo, no remote, branch not found, `--no-push` but branch absent |
+| 5 | Conflict detected | `--check` / `--worktree` found conflicts |
+| 6 | Worktree problem | dirty worktree, could not create/remove |
+
+Error `code` values: `NOT_A_REPO`, `NO_REMOTE`, `UNPARSEABLE_REMOTE`, `SOURCE_NOT_FOUND`,
+`TARGET_NOT_FOUND`, `SAME_BRANCH`, `BRANCH_NOT_PUSHED`, `DETACHED_HEAD`,
+`CONFIRMATION_REQUIRED`, `WORKTREE_OCCUPIED`, `WORKTREE_FAILED`, `DIRTY_WORKTREE`,
+`CONFLICT`, `GIT_FAILED`, `USAGE`.
+
+---
+
+## Flag Reference (`qkpr pr`)
+
+| Flag | Effect |
+|---|---|
+| `--json` | stdout is a single JSON object; human logs go to stderr |
+| `--quiet` | suppress human logging |
+| `--dry-run` | print the plan, execute no step |
+| `-y`, `--yes` | answer unspecified confirmations with their conservative default (never enables a write) |
+| `--push` / `--no-push` | whether to push a missing source branch; `--no-push` + missing → exit 4 |
+| `--open` / `--no-open` | open the PR page |
+| `--clipboard` / `--no-clipboard` | copy the PR description |
+| `--worktree[=<path>]` | do the merge preview in an isolated worktree |
+| `--merge-branch[=<name>]` | create the merge branch |
+| `--check` | conflict detection only (`git merge-tree`) |
+| `--inplace` | legacy: checkout the merge branch in the current worktree (destructive) |
+| `-w`, `--workitem <id>` | inject a Feishu workitem reference (`resolve M-<id>`) |
+
+Non-interactive defaults are deliberately inert: **no push, no browser, no clipboard**.
+
+---
+
+## Non-Negotiable Rules
+
+1. **Never run bare `qkpr pr`** in an agent context — it opens an interactive menu.
+2. **Always pass `--no-push`** unless you have verified the branch should be pushed.
+3. **Always pass `--json`**; parse the JSON, never the human log.
+4. **Do not use `--inplace`** — it checks out a merge branch and can hard-reset the working tree.
+5. Treat exit code 3 as "I forgot a required argument", not as success.
+6. In detached HEAD, pass `source` explicitly.
+
+---
+
+## Human Interactive Mode (unchanged)
+
+These are for people, not agents:
+
+```bash
+qkpr                      # main menu
+qkpr pr                   # interactive branch selection
+qkpr pr main              # target chosen, merge branch asked
+qkpr commit               # AI-generated commit message
+qkpr branch               # AI-generated branch name
+qkpr config               # configure Gemini API key
 ```
-<type>(<scope>): <subject>
 
-<body>
+`qkpr commit` / `qkpr branch` need a Gemini API key (`qkpr config`, or `QUICK_PR_GEMINI_API_KEY`).
 
-<footer>
-```
+> `--skip` is deprecated and now behaves like `--check`.
 
-### Types
-- `feat` - New feature
-- `fix` - Bug fix
-- `docs` - Documentation changes
-- `style` - Code style changes (formatting, etc.)
-- `refactor` - Code refactoring
-- `perf` - Performance improvements
-- `test` - Adding or updating tests
-- `chore` - Maintenance tasks
-- `ci` - CI/CD changes
-- `build` - Build system changes
+---
 
-## Configuration File
+## Common Agent Mistakes
 
-API keys and settings are stored locally in:
-```
-~/.qkpr/config.json
-```
-
-## Requirements
-
-- `git` version 2.0+
-- Node.js version 18+
-- Gemini API key (for AI features)
-
-## License
-
-MIT License © KazooTTT
+| Mistake | Fix |
+|---|---|
+| `qkpr pr` with no target | pass the target positionally |
+| Assuming target defaults to `main` | it does not; you get exit 3 |
+| Running `qkpr pr main` (no `--json`/`--no-push`) | it may push and open a browser |
+| Parsing stdout of a non-`--json` run | pass `--json`, read the JSON |
+| Retrying after exit 4 blindly | read `code`: `TARGET_NOT_FOUND` means fix the branch name |
+| Using `--worktree` then forgetting cleanup | `npx qkpr@latest worktree clean` |

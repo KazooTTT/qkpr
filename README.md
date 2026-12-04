@@ -13,6 +13,14 @@ quick create pr with interactive branch selection
 
 ## Installation
 
+No install needed — run it straight from npm (recommended, always latest):
+
+```bash
+npx qkpr@latest --help
+```
+
+Or install globally:
+
 ```bash
 # Using npm
 npm install -g qkpr
@@ -24,20 +32,54 @@ pnpm add -g qkpr
 yarn global add qkpr
 ```
 
-## Claude Code Integration
+## For AI Agents
 
-qkpr provides a Claude Code skill for better AI assistant integration. To install:
-
-### Global Installation (Recommended)
+qkpr has a fully non-interactive mode. **The agent call template:**
 
 ```bash
-# From npm (if installed globally)
-cp -r $(npm root -g)/qkpr/skills/qkpr ~/.claude/skills/
+# Pure query: no branch, no worktree, no HEAD change, no push, no browser
+npx qkpr@latest pr main --json --no-push
 
-# From pnpm
-cp -r $(pnpm root -g)/qkpr/skills/qkpr ~/.claude/skills/
+# Preview conflicts in an isolated worktree (current checkout untouched)
+npx qkpr@latest pr main --json --no-push --worktree
 
-# Or download directly
+# Conflict detection only, zero side effects, exit 5 on conflict
+npx qkpr@latest pr main --json --no-push --check
+
+# List branches with their pushed state
+npx qkpr@latest branches --json
+```
+
+In `--json` mode stdout carries only JSON; human logs go to stderr.
+Branch on the exit code, never parse prose.
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 2 | Usage error (unknown flag) |
+| 3 | Confirmation required but running non-interactively (e.g. missing target) |
+| 4 | Precondition failed (not a repo / no remote / branch not found) |
+| 5 | Conflict detected |
+| 6 | Worktree problem (dirty, could not create/remove) |
+
+## Skill Installation
+
+qkpr ships with an agent skill. Install it with one command:
+
+```bash
+# Default target: ~/.config/alma/skills/qkpr/SKILL.md
+npx qkpr@latest skill
+
+# Print to stdout (pipe it anywhere)
+npx qkpr@latest skill --print
+
+# Custom target directory
+npx qkpr@latest skill --dir ~/.claude/skills/qkpr
+```
+
+Manual alternative (no npm install needed):
+
+```bash
 mkdir -p ~/.claude/skills/qkpr
 curl -o ~/.claude/skills/qkpr/SKILL.md \
   https://raw.githubusercontent.com/KazooTTT/qkpr/main/skills/qkpr/SKILL.md

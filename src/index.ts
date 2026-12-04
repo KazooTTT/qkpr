@@ -6,6 +6,8 @@ import { bold, cyan, dim, green, red, yellow } from 'kolorist'
 import open from 'open'
 import yargs from 'yargs'
 import { hideBin } from 'yargs/helpers'
+import { runBranchesCommand, runSkillCommand, runWorktreeCommand } from './commands/misc.js'
+import { runPRCommand } from './commands/pr.js'
 import { cleanRepository } from './services/clean.js'
 import {
   copyToClipboard,
@@ -749,195 +751,417 @@ async function handlePRCommand(
   console.log(green('\n🎉  PR creation process completed!\n'))
 }
 
-const _argv = yargs(hideBin(process.argv))
-  .scriptName('qkpr')
-  .usage('Usage: $0 <command> [options]')
-  .command(
-    '$0',
-    'Show interactive menu to choose features',
-    () => {},
-    async () => {
-      await showMainMenu()
-    },
-  )
-  .command(
-    'pr [branch] [target]',
-    '🔧  Create a Pull Request with interactive branch selection',
-    (yargs) => {
-      return yargs
-        .positional('branch', {
-          describe: 'Target branch, or source branch when target is also provided',
+/** 用法错误（未知 flag / 未知命令），统一映射 exit 2 */
+class UsageError extends Error {
+  readonly code = 'USAGE'
+  constructor(message: string) {
+    super(message)
+    this.name = 'UsageError'
+  }
+}
+
+let usageFailed = false
+
+function buildCli(): unknown {
+  return yargs(hideBin(process.argv))
+    .scriptName('qkpr')
+    .usage('Usage: $0 <command> [options]')
+    .command(
+      '$0',
+      'Show interactive menu to choose features',
+      () => {},
+      async () => {
+        await showMainMenu()
+      },
+    )
+    .command(
+      'pr [branch] [target]',
+      '🔧  Create a Pull Request with interactive branch selection',
+      (yargs) => {
+        return yargs
+          .positional('branch', {
+            describe: 'Target branch, or source branch when target is also provided',
+            type: 'string',
+          })
+          .positional('target', {
+            describe: 'Target branch when explicitly specifying source and target',
+            type: 'string',
+          })
+          .option('skip', {
+            describe: '[deprecated] Alias for --check',
+            type: 'boolean',
+            default: false,
+          })
+          .option('source', {
+            alias: 's',
+            describe: 'Interactively search and select the source branch',
+            type: 'boolean',
+            default: false,
+          })
+          .option('workitem', {
+            alias: 'w',
+            describe: 'Feishu workitem number. Use -w to auto-extract from branch name',
+          })
+          .option('json', {
+            describe: 'Output a single JSON object on stdout; human logs go to stderr',
+            type: 'boolean',
+            default: false,
+          })
+          .option('quiet', {
+            describe: 'Suppress human-readable logging',
+            type: 'boolean',
+            default: false,
+          })
+          .option('dry-run', {
+            describe: 'Print the plan without executing any step',
+            type: 'boolean',
+            default: false,
+          })
+          .option('yes', {
+            alias: 'y',
+            describe: 'Answer every unspecified confirmation with its conservative default',
+            type: 'boolean',
+            default: false,
+          })
+          .option('push', {
+            describe: 'Push the source branch when it is missing on origin',
+            type: 'boolean',
+          })
+          .option('no-push', {
+            describe: 'Fail instead of pushing when the source branch is missing on origin',
+            type: 'boolean',
+          })
+          .option('open', {
+            describe: 'Open the PR page in a browser',
+            type: 'boolean',
+          })
+          .option('no-open', {
+            describe: 'Do not open the PR page',
+            type: 'boolean',
+          })
+          .option('clipboard', {
+            describe: 'Copy the PR description to the clipboard',
+            type: 'boolean',
+          })
+          .option('no-clipboard', {
+            describe: 'Do not touch the clipboard',
+            type: 'boolean',
+          })
+          .option('worktree', {
+            describe: 'Do the merge preview in an isolated git worktree',
+            type: 'boolean',
+          })
+          .option('worktree-path', {
+            describe: 'Explicit path for the worktree',
+            type: 'string',
+          })
+          .option('inplace', {
+            describe: 'Legacy: checkout the merge branch in the current worktree (destructive)',
+            type: 'boolean',
+            default: false,
+          })
+          .option('merge-branch', {
+            describe: 'Create a merge branch for conflict resolution',
+            type: 'boolean',
+          })
+          .option('check', {
+            describe: 'Only detect conflicts (no side effects), exit 5 on conflict',
+            type: 'boolean',
+            default: false,
+          })
+      },
+      async (argv) => {
+        const legacySkip = argv.skip as boolean | undefined
+        if (legacySkip) {
+          console.error('[qkpr] --skip is deprecated and now maps to --check. Use --check or --no-push/--no-open/--no-clipboard.')
+        }
+
+        // 位置参数语义（与旧版一致）：
+        //   qkpr pr B        → 当前分支 → B
+        //   qkpr pr A B      → A → B
+        const posBranch = argv.branch as string | undefined
+        const posTarget = argv.target as string | undefined
+        const resolvedSource = posTarget ? posBranch : undefined
+        const resolvedTarget = posTarget ?? posBranch
+
+        const options = {
+          source: resolvedSource,
+          target: resolvedTarget,
+          json: argv.json as boolean | undefined,
+          quiet: argv.quiet as boolean | undefined,
+          dryRun: argv.dryRun as boolean | undefined,
+          yes: argv.yes as boolean | undefined,
+          push: pickBool(argv.push, argv.noPush ?? argv['no-push']),
+          open: pickBool(argv.open, argv.noOpen ?? argv['no-open']),
+          clipboard: pickBool(argv.clipboard, argv.noClipboard ?? argv['no-clipboard']),
+          worktree: argv.inplace ? false : (argv.worktree as boolean | undefined),
+          worktreePath: argv.worktreePath as string | undefined,
+          mergeBranch: argv.mergeBranch as boolean | undefined,
+          check: (argv.check as boolean | undefined) || legacySkip || false,
+          workitem: argv.workitem as string | boolean | undefined,
+        }
+
+        // --skip 旧语义是"跳过 merge 分支"，等价于 check=false + mergeBranch=false
+        if (legacySkip) {
+          options.mergeBranch = false
+          options.worktree = false
+          options.check = false
+        }
+
+        const code = await runPRCommand(options)
+        if (!usageFailed)
+          process.exitCode = code
+
+        if (!options.json && !options.quiet && !argv.noUpdateCheck)
+          await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'skill',
+      '📦  Install the bundled agent skill (SKILL.md)',
+      yargs => yargs
+        .option('print', { describe: 'Print SKILL.md to stdout instead of writing it', type: 'boolean', default: false })
+        .option('dir', { describe: 'Target directory (default: ~/.config/alma/skills/qkpr)', type: 'string' })
+        .option('json', { type: 'boolean', default: false }),
+      (argv) => {
+        const code = runSkillCommand({
+          print: argv.print as boolean,
+          dir: argv.dir as string | undefined,
+          json: argv.json as boolean,
+        })
+        if (!usageFailed)
+          process.exitCode = code
+      },
+    )
+    .command(
+      'branches',
+      '🌿  List branches with their remote state',
+      yargs => yargs.option('json', { type: 'boolean', default: false }),
+      (argv) => {
+        runBranchesCommand({ json: argv.json as boolean })
+      },
+    )
+    .command(
+      'worktree <action>',
+      '🧪  Manage qkpr merge worktrees (list | clean)',
+      (yargs) => {
+        return yargs
+          .positional('action', { describe: 'list | clean', type: 'string', demandOption: true })
+          .option('json', { type: 'boolean', default: false })
+          .option('force', { type: 'boolean', default: false })
+          .option('yes', { alias: 'y', type: 'boolean', default: false })
+      },
+      async (argv) => {
+        const code = await runWorktreeCommand({
+          action: argv.action as string,
+          json: argv.json as boolean,
+          force: argv.force as boolean,
+          yes: argv.yes as boolean,
+        })
+        if (!usageFailed)
+          process.exitCode = code
+      },
+    )
+    .command(
+      'update',
+      '📦  Update qkpr to the latest release',
+      () => {},
+      () => handleUpdateCommand(packageName),
+    )
+    .command(
+      'clean',
+      '🧹  Fetch all remotes and tags, and prune stale remote-tracking refs',
+      () => {},
+      handleCleanCommand,
+    )
+    .command(
+      'commit',
+      '🤖  Generate commit message using AI',
+      () => {},
+      async () => {
+        await handleCommitCommand()
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'branch',
+      '🌿  Generate branch name using AI',
+      () => {},
+      async () => {
+        await handleBranchCommand()
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'del [branch]',
+      '🗑️  Delete merge branches locally, with optional remote deletion',
+      (yargs) => {
+        return yargs
+          .positional('branch', {
+            describe: 'Specific merge branch to delete',
+            type: 'string',
+          })
+          .option('remote', {
+            alias: 'r',
+            describe: 'Also delete the remote branch on origin',
+            type: 'boolean',
+            default: false,
+          })
+      },
+      async (argv) => {
+        await handleDeleteMergeBranchCommand(argv.branch as string | undefined, {
+          remote: argv.remote as boolean | undefined,
+        })
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'back',
+      '🔙  Switch back to source branch from a merge branch',
+      () => {},
+      async () => {
+        await handleBackCommand()
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'config',
+      '⚙️   Configure Gemini API Key',
+      () => {},
+      async () => {
+        await handleConfigCommand()
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'config:model',
+      '🔧  Configure Gemini Model',
+      () => {},
+      async () => {
+        await handleConfigModelCommand()
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'config:prompt-lang',
+      '🌐  Configure Prompt Language',
+      () => {},
+      async () => {
+        await handleConfigPromptLangCommand()
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'config:prompts',
+      '📝  Configure Custom Prompts',
+      () => {},
+      async () => {
+        await handleConfigPromptsCommand()
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'pin [branch]',
+      '📌  Pin a branch for quick access',
+      (yargs) => {
+        return yargs.positional('branch', {
+          describe: 'Branch name to pin',
           type: 'string',
         })
-        .positional('target', {
-          describe: 'Target branch when explicitly specifying source and target',
+      },
+      async (argv) => {
+        await handlePinCommand(argv.branch)
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'unpin [branch]',
+      '📍  Unpin a branch',
+      (yargs) => {
+        return yargs.positional('branch', {
+          describe: 'Branch name to unpin',
           type: 'string',
         })
-        .option('skip', {
-          describe: 'Skip creating merge branch / conflict checks (open PR link only)',
-          type: 'boolean',
-          default: false,
-        })
-        .option('source', {
-          alias: 's',
-          describe: 'Interactively search and select the source branch',
-          type: 'boolean',
-          default: false,
-        })
-        .option('workitem', {
-          alias: 'w',
-          describe: 'Feishu workitem number. Use -w to auto-extract from branch name',
-        })
-    },
-    async (argv) => {
-      await handlePRCommand(argv.branch as string | undefined, argv.target as string | undefined, {
-        source: argv.source as boolean | undefined,
-        skip: argv.skip as boolean | undefined,
-        workitem: argv.workitem as string | boolean | undefined,
-      })
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'update',
-    '📦  Update qkpr to the latest release',
-    () => {},
-    () => handleUpdateCommand(packageName),
-  )
-  .command(
-    'clean',
-    '🧹  Fetch all remotes and tags, and prune stale remote-tracking refs',
-    () => {},
-    handleCleanCommand,
-  )
-  .command(
-    'commit',
-    '🤖  Generate commit message using AI',
-    () => {},
-    async () => {
-      await handleCommitCommand()
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'branch',
-    '🌿  Generate branch name using AI',
-    () => {},
-    async () => {
-      await handleBranchCommand()
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'del [branch]',
-    '🗑️  Delete merge branches locally, with optional remote deletion',
-    (yargs) => {
-      return yargs
-        .positional('branch', {
-          describe: 'Specific merge branch to delete',
-          type: 'string',
-        })
-        .option('remote', {
-          alias: 'r',
-          describe: 'Also delete the remote branch on origin',
-          type: 'boolean',
-          default: false,
-        })
-    },
-    async (argv) => {
-      await handleDeleteMergeBranchCommand(argv.branch as string | undefined, {
-        remote: argv.remote as boolean | undefined,
-      })
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'back',
-    '🔙  Switch back to source branch from a merge branch',
-    () => {},
-    async () => {
-      await handleBackCommand()
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'config',
-    '⚙️   Configure Gemini API Key',
-    () => {},
-    async () => {
-      await handleConfigCommand()
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'config:model',
-    '🔧  Configure Gemini Model',
-    () => {},
-    async () => {
-      await handleConfigModelCommand()
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'config:prompt-lang',
-    '🌐  Configure Prompt Language',
-    () => {},
-    async () => {
-      await handleConfigPromptLangCommand()
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'config:prompts',
-    '📝  Configure Custom Prompts',
-    () => {},
-    async () => {
-      await handleConfigPromptsCommand()
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'pin [branch]',
-    '📌  Pin a branch for quick access',
-    (yargs) => {
-      return yargs.positional('branch', {
-        describe: 'Branch name to pin',
-        type: 'string',
-      })
-    },
-    async (argv) => {
-      await handlePinCommand(argv.branch)
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'unpin [branch]',
-    '📍  Unpin a branch',
-    (yargs) => {
-      return yargs.positional('branch', {
-        describe: 'Branch name to unpin',
-        type: 'string',
-      })
-    },
-    async (argv) => {
-      await handleUnpinCommand(argv.branch)
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .command(
-    'pinned',
-    '📋  List all pinned branches',
-    () => {},
-    async () => {
-      await handleListPinnedCommand()
-      await checkAndNotifyUpdate(packageName, version)
-    },
-  )
-  .version(version)
-  .alias('v', 'version')
-  .help('h')
-  .alias('h', 'help')
-  .epilog(
-    'For more information, visit https://github.com/KazooTTT/qkpr',
-  )
-  .argv
+      },
+      async (argv) => {
+        await handleUnpinCommand(argv.branch)
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .command(
+      'pinned',
+      '📋  List all pinned branches',
+      () => {},
+      async () => {
+        await handleListPinnedCommand()
+        await checkAndNotifyUpdate(packageName, version)
+      },
+    )
+    .version(version)
+    .alias('v', 'version')
+    .help('h')
+    .alias('h', 'help')
+    .epilog(
+      'For more information, visit https://github.com/KazooTTT/qkpr',
+    )
+  // 未知 flag / 未知命令必须报错退出（exit 2），而不是被静默忽略后继续跑主流程
+    .strict()
+    .fail((msg, err) => {
+    // 用法错误：只打印消息，设 exitCode 后让 yargs 正常返回
+    // 注意：不要在这里调 yargsInstance.showHelp —— 这个版本的签名会抛
+    // TypeError: emit is not a function
+      const text = err && !msg ? err.message : msg
+      process.stderr.write(`qkpr: ${text}\n`)
+      process.stderr.write('Run `qkpr --help` for usage.\n')
+      usageFailed = true
+      process.exitCode = 2
+    })
+    .argv
+}
+
+try {
+  buildCli()
+  // fail() 已设好 exitCode=2，但 yargs 仍会继续调用 handler；
+  // handler 里的业务逻辑不该再覆盖这个退出码。
+  if (usageFailed)
+    process.exitCode = 2
+}
+catch (error) {
+  if (error instanceof UsageError) {
+    process.exitCode = 2
+  }
+  else if (typeof (error as { code?: string })?.code === 'string') {
+    const code = (error as { code: string }).code
+    const map: Record<string, number> = {
+      USAGE: 2,
+      CONFIRMATION_REQUIRED: 3,
+      NOT_A_REPO: 4,
+      NO_REMOTE: 4,
+      UNPARSEABLE_REMOTE: 4,
+      SOURCE_NOT_FOUND: 4,
+      TARGET_NOT_FOUND: 4,
+      SAME_BRANCH: 2,
+      BRANCH_NOT_PUSHED: 4,
+      DETACHED_HEAD: 4,
+      WORKTREE_OCCUPIED: 6,
+      WORKTREE_FAILED: 6,
+      DIRTY_WORKTREE: 6,
+      CONFLICT: 5,
+    }
+    process.exitCode = map[code] ?? 1
+  }
+  else {
+    throw error
+  }
+}
+
+/** yargs 会把 --no-x 解析成 x=false 并额外暴露 noX；统一成一个三态布尔 */
+function pickBool(value: unknown, negated: unknown): boolean | undefined {
+  if (negated === true)
+    return false
+  if (value === false)
+    return false
+  if (value === true)
+    return true
+  return undefined
+}
