@@ -10,12 +10,15 @@
  * 所有 inquirer 调用都必须走这里，业务代码不允许直接 import inquirer。
  */
 
+import type { WriteStream } from 'node:tty'
 import type { PlanErrorCode } from './plan.js'
 import inquirer from 'inquirer'
+import autocompletePrompt from 'inquirer-autocomplete-prompt'
 
 export interface GateOptions {
   interactive?: boolean
   yes?: boolean
+  output?: WriteStream
 }
 
 export interface Choice<T> {
@@ -64,6 +67,7 @@ export class PromptGate {
   readonly interactive: boolean
   readonly yes: boolean
   readonly warnings: string[] = []
+  private readonly prompt: typeof inquirer.prompt
 
   constructor(options: GateOptions = {}) {
     this.interactive = options.interactive ?? resolveInteractivity({
@@ -72,6 +76,8 @@ export class PromptGate {
       env: process.env,
     })
     this.yes = options.yes ?? false
+    this.prompt = inquirer.createPromptModule({ output: options.output })
+    this.prompt.registerPrompt('autocomplete', autocompletePrompt)
   }
 
   warn(message: string): void {
@@ -106,15 +112,13 @@ export class PromptGate {
       )
     }
 
-    const { value } = await inquirer.prompt<{ value: boolean }>([
+    const { value } = await this.prompt<{ value: boolean }>([
       { type: 'confirm', name: 'value', message, default: defaultValue },
     ])
     return value
   }
 
-  /**
-   * 单选。
-   */
+  /** 单选，支持输入关键词筛选。 */
   async select<T>(message: string, choices: Choice<T>[], defaultValue?: T): Promise<T> {
     if (!this.interactive) {
       if (defaultValue !== undefined) {
@@ -132,16 +136,19 @@ export class PromptGate {
       )
     }
 
-    const { value } = await inquirer.prompt<{ value: T }>([
+    const { value } = await this.prompt<{ value: T }>([
       {
-        type: 'list',
+        type: 'autocomplete',
         name: 'value',
         message,
         default: defaultValue,
-        choices: choices.map(c => ({
-          name: c.hint ? `${c.label} ${c.hint}` : c.label,
-          value: c.value,
-        })),
+        source: async (_answers: unknown, input = '') => {
+          const query = input.toLowerCase()
+          return choices.filter(c => c.label.toLowerCase().includes(query)).map(c => ({
+            name: c.hint ? `${c.label} ${c.hint}` : c.label,
+            value: c.value,
+          }))
+        },
       },
     ])
     return value
@@ -160,7 +167,7 @@ export class PromptGate {
       return ''
     }
 
-    const { value } = await inquirer.prompt<{ value: string }>([
+    const { value } = await this.prompt<{ value: string }>([
       { type: 'input', name: 'value', message, default: defaultValue },
     ])
     return value
@@ -182,7 +189,7 @@ export class PromptGate {
       )
     }
 
-    const { values } = await inquirer.prompt<{ values: T[] }>([
+    const { values } = await this.prompt<{ values: T[] }>([
       {
         type: 'checkbox',
         name: 'values',

@@ -4,7 +4,7 @@ import { applyPlan } from '../core/apply.js'
 import { PromptGate } from '../core/gate.js'
 import { getBranchNames, getGitInfo, isBranchPushed } from '../core/git.js'
 import { Output } from '../core/output.js'
-import { isPlanError } from '../core/plan.js'
+import { isPlanError, planError } from '../core/plan.js'
 import { buildPRPlan } from '../core/pr-plan.js'
 import { copyToClipboard } from '../services/pr.js'
 import { printPRBanner } from '../utils/banner.js'
@@ -18,6 +18,7 @@ import { printPRBanner } from '../utils/banner.js'
 
 export interface PRCommandOptions {
   source?: string
+  selectSource?: boolean
   target?: string
   json?: boolean
   quiet?: boolean
@@ -36,7 +37,7 @@ export interface PRCommandOptions {
 
 export async function runPRCommand(options: PRCommandOptions): Promise<number> {
   const output = new Output({ json: options.json, quiet: options.quiet })
-  const gate = new PromptGate({ yes: options.yes })
+  const gate = new PromptGate({ yes: options.yes, output: output.json || output.quiet ? process.stderr : process.stdout })
   const cwd = process.cwd()
 
   if (!output.json && !output.quiet)
@@ -56,15 +57,24 @@ export async function runPRCommand(options: PRCommandOptions): Promise<number> {
   const interactive = gate.interactive
 
   // ---- 1. 补齐 source ----
-  let source = options.source
-  if (!source && interactive) {
+  let source = options.source ?? (info.detached ? undefined : info.currentBranch)
+  if (options.selectSource && !options.source && info.isGitRepo && info.remoteUrl) {
+    if (!interactive) {
+      const error = planError('CONFIRMATION_REQUIRED', 'Source branch selection requires a terminal.', {
+        hint: 'Specify it explicitly: qkpr pr <source> <target>.',
+      })
+      output.result(error)
+      return exitFor(error)
+    }
+
     const branches = getBranchNames(cwd)
-    const current = safeCurrentBranch(cwd)
-    source = await gate.select(
-      'Select source branch',
-      branches.map(b => ({ label: b, value: b })),
-      current ?? undefined,
-    )
+    if (branches.length > 0) {
+      source = await gate.select(
+        'Select source branch',
+        branches.map(b => ({ label: b, value: b })),
+        source,
+      )
+    }
   }
 
   // ---- 2. 预扫一次以决定还需问什么 ----
@@ -86,13 +96,14 @@ export async function runPRCommand(options: PRCommandOptions): Promise<number> {
       return exitFor(probe)
     }
 
-    if (probe.code === 'CONFIRMATION_REQUIRED' && !options.target) {
-      const branches = getBranchNames(cwd).filter(b => b !== source)
-      const target = await gate.select(
+    const targets = probe.code === 'CONFIRMATION_REQUIRED' && !options.target
+      ? getBranchNames(cwd).filter(b => b !== source)
+      : []
+    if (targets.length > 0) {
+      options.target = await gate.select(
         'Select target branch',
-        branches.map(b => ({ label: b, value: b })),
+        targets.map(b => ({ label: b, value: b })),
       )
-      options.target = target
     }
     else {
       // 其他错误在交互模式下也直接报（参数错误不该靠对话掩盖）
@@ -218,14 +229,4 @@ function exitFor(error: PlanError): number {
     CONFLICT: 5,
   }
   return map[error.code] ?? 1
-}
-
-function safeCurrentBranch(cwd: string): string | null {
-  try {
-    const info = getGitInfo(cwd)
-    return info.detached ? null : info.currentBranch
-  }
-  catch {
-    return null
-  }
 }

@@ -1,11 +1,12 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 /**
- * 端到端：跑真实 CLI 入口，stdin 强制为 /dev/null（非 TTY）。
+ * 端到端：跑真实 CLI 入口，默认关闭 stdin 来验证非 TTY 模式。
  *
  * 这些用例是"AI / 脚本可用性"的合同——它们断言退出码、JSON 结构、
  * 以及"绝不静默成功"这条不变量。
@@ -156,6 +157,17 @@ describe('qkpr pr --json（非 TTY）', () => {
     expect(json).toMatchObject({ ok: false, code: 'CONFIRMATION_REQUIRED' })
   })
 
+  it('does not silently use the current branch when -s is requested without a TTY', () => {
+    const r = repo()
+    r.git('switch', '-c', 'feat/current')
+    r.git('push', '--quiet', 'origin', 'feat/current')
+
+    const out = run(r.cwd, ['pr', '-s', 'main', '--json', '--no-push'])
+
+    expect(out.status).toBe(3)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: false, code: 'CONFIRMATION_REQUIRED' })
+  })
+
   it('exits 4 with TARGET_NOT_FOUND for an unknown target, without entering a prompt', () => {
     const r = repo()
     r.git('checkout', '--quiet', '-b', 'feat/x')
@@ -181,15 +193,16 @@ describe('qkpr pr --json（非 TTY）', () => {
     expect(parseJson(out.stdout)).toMatchObject({ ok: false, code: 'BRANCH_NOT_PUSHED' })
   })
 
-  it('succeeds with a parseable JSON payload and exit 0', () => {
+  it.each([{}, { QKPR_FORCE_INTERACTIVE: '1' }])('uses the current branch without asking when a target is given (%j)', (env) => {
     const r = repo()
     r.git('checkout', '--quiet', '-b', 'feat/x')
     r.git('commit', '--quiet', '--allow-empty', '-m', 'feat: add thing')
     r.git('push', '--quiet', 'origin', 'feat/x')
 
-    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push'])
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--no-open', '--no-clipboard', '--no-merge-branch'], env)
 
     expect(out.status).toBe(0)
+    expect(out.stderr).not.toContain('Select source branch')
     const json = parseJson(out.stdout)
     expect(json).toMatchObject({
       ok: true,
@@ -200,6 +213,46 @@ describe('qkpr pr --json（非 TTY）', () => {
     })
     expect(json.commits).toContain('- feat: add thing')
   })
+
+  it('searches both branch menus with -s, without putting prompts on JSON stdout', async () => {
+    const r = repo()
+    r.git('switch', '-c', 'feat/current')
+    r.git('branch', 'feat/needle')
+    r.git('branch', 'release/stable')
+    r.git('push', '--quiet', 'origin', 'feat/needle')
+
+    const child = spawn(process.execPath, [TSX_CLI, ENTRY, 'pr', '-s', '--json', '--no-push', '--no-open', '--no-clipboard', '--no-merge-branch'], {
+      cwd: r.cwd,
+      env: { ...process.env, QKPR_FORCE_INTERACTIVE: '1' },
+      timeout: 8000,
+    })
+
+    const keys: [RegExp, string][] = [
+      [/Select source branch.*type to search/, 'NEEDLE'],
+      [/Select source branch NEEDLE\r?\n[^\n]*feat\/needle/, '\r'],
+      [/Select target branch.*type to search/, 'STABLE'],
+      [/Select target branch STABLE\r?\n[^\n]*release\/stable/, '\r'],
+    ]
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', chunk => stdout += chunk)
+    child.stderr.setEncoding('utf8').on('data', (chunk) => {
+      stderr += chunk
+      const next = keys[0]
+      if (next && next[0].test(stripVTControlCharacters(stderr))) {
+        keys.shift()
+        child.stdin.write(next[1])
+      }
+    })
+    const status = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', resolve)
+    })
+
+    expect(status, stderr).toBe(0)
+    expect(keys).toHaveLength(0)
+    expect(parseJson(stdout)).toMatchObject({ ok: true, source: 'feat/needle', target: 'release/stable' })
+  }, 10000)
 
   it('does not create any worktree or branch for a plain --json query', () => {
     const r = repo()

@@ -886,6 +886,7 @@ function buildCli(): unknown {
 
         const options = {
           source: resolvedSource,
+          selectSource: argv.source as boolean,
           target: resolvedTarget,
           json: argv.json as boolean | undefined,
           quiet: argv.quiet as boolean | undefined,
