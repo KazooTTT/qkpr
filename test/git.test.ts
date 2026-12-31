@@ -7,11 +7,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   getAllBranchesDetailed,
   getBranchNames,
+  getCommitsBetween,
   getGitInfo,
+  isAncestor,
   isBranchPushed,
+  isMissingRemoteRefError,
   isWorktreeDirty,
   listWorktrees,
   refExists,
+  refreshRemoteTargetBranch,
 } from '../src/core/git'
 
 /**
@@ -244,6 +248,79 @@ describe('listWorktrees', () => {
 
     expect(detached?.branch).toBeNull()
     expect(detached?.head).toMatch(/^[\da-f]{40}$/)
+  })
+})
+
+describe('refreshRemoteTargetBranch / isAncestor / getCommitsBetween', () => {
+  function repoWithOrigin(): { root: string, cwd: string, git: (...args: string[]) => string } {
+    const r = repo()
+    execFileSync('git', ['init', '--quiet', '--bare', '--template=', join(r.root, 'remote.git')], { stdio: ['ignore', 'pipe', 'pipe'] })
+    r.git('remote', 'add', 'origin', join(r.root, 'remote.git'))
+    r.git('push', '--quiet', 'origin', 'main')
+    execFileSync('git', ['fetch', '--quiet', 'origin'], { cwd: r.cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+    return r
+  }
+
+  it('refreshes a stale origin/<target> from the remote', () => {
+    const r = repoWithOrigin()
+    const stale = r.git('rev-parse', 'origin/main')
+
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'remote advance')
+    r.git('push', '--quiet', 'origin', 'main')
+    r.git('update-ref', 'refs/remotes/origin/main', stale)
+    expect(r.git('rev-parse', 'origin/main')).toBe(stale)
+
+    const result = refreshRemoteTargetBranch('main', r.cwd)
+
+    expect(result.ok).toBe(true)
+    expect(r.git('rev-parse', 'origin/main')).toBe(r.git('rev-parse', 'main'))
+    expect(r.git('rev-parse', 'origin/main')).not.toBe(stale)
+  })
+
+  it('reports failure when origin cannot be reached', () => {
+    const r = repo()
+    r.git('remote', 'add', 'origin', join(r.root, 'missing.git'))
+
+    const result = refreshRemoteTargetBranch('main', r.cwd)
+
+    expect(result.ok).toBe(false)
+    expect(result.stderr.length).toBeGreaterThan(0)
+  })
+
+  it('detects a missing remote ref from fetch stderr', () => {
+    expect(isMissingRemoteRefError('fatal: couldn\'t find remote ref refs/heads/nope')).toBe(true)
+    expect(isMissingRemoteRefError('fatal: Could not find remote ref refs/heads/nope')).toBe(true)
+    expect(isMissingRemoteRefError('fatal: unable to access origin')).toBe(false)
+  })
+
+  it('reports whether a branch is already contained in the target', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    expect(isAncestor('feat/x', 'main', r.cwd)).toBe(false)
+
+    r.git('checkout', '--quiet', 'main')
+    r.git('merge', '--quiet', '--no-edit', 'feat/x')
+    expect(isAncestor('feat/x', 'main', r.cwd)).toBe(true)
+  })
+
+  it('lists commits against the given base ref, not a stale local branch', () => {
+    const r = repoWithOrigin()
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'main: already on origin')
+    r.git('push', '--quiet', 'origin', 'main')
+    execFileSync('git', ['fetch', '--quiet', 'origin'], { cwd: r.cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'feat: only on source')
+    r.git('branch', '--force', 'main', 'origin/main~1')
+
+    expect(getCommitsBetween('main', 'feat/x', r.cwd)).toEqual([
+      '- feat: only on source',
+      '- main: already on origin',
+    ])
+    expect(getCommitsBetween('origin/main', 'feat/x', r.cwd)).toEqual([
+      '- feat: only on source',
+    ])
   })
 })
 

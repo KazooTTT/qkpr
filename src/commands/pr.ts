@@ -2,7 +2,7 @@ import type { PlanError } from '../core/plan.js'
 import type { BuildPRPlanInput } from '../core/pr-plan.js'
 import { applyPlan } from '../core/apply.js'
 import { PromptGate } from '../core/gate.js'
-import { getBranchNames, getGitInfo, isBranchPushed } from '../core/git.js'
+import { getBranchNames, getGitInfo, isBranchPushed, isMissingRemoteRefError, refreshRemoteTargetBranch } from '../core/git.js'
 import { Output } from '../core/output.js'
 import { isPlanError, planError } from '../core/plan.js'
 import { buildPRPlan } from '../core/pr-plan.js'
@@ -33,6 +33,8 @@ export interface PRCommandOptions {
   mergeBranch?: boolean
   check?: boolean
   workitem?: string | boolean
+  /** 默认 true：在规划前 fetch origin/<target>。`--no-fetch` 关闭。 */
+  fetch?: boolean
 }
 
 export async function runPRCommand(options: PRCommandOptions): Promise<number> {
@@ -77,8 +79,47 @@ export async function runPRCommand(options: PRCommandOptions): Promise<number> {
     }
   }
 
+  const fetchWarnings: string[] = []
+  let refreshedTarget: string | undefined
+
+  const refreshTargetIfNeeded = (): PlanError | null => {
+    if (options.fetch === false || !options.target || refreshedTarget === options.target)
+      return null
+    if (!info.isGitRepo || !info.remoteUrl)
+      return null
+
+    const fetched = refreshRemoteTargetBranch(options.target, cwd)
+    refreshedTarget = options.target
+    if (fetched.ok)
+      return null
+
+    if (isMissingRemoteRefError(fetched.stderr)) {
+      fetchWarnings.push(
+        `Could not fetch origin/${options.target}: remote branch not found. Using last-known local refs.`,
+      )
+      return null
+    }
+
+    return planError(
+      'FETCH_FAILED',
+      `Failed to fetch origin/${options.target}.`,
+      {
+        hint: 'Check the network and origin remote, or re-run with --no-fetch to use the last-known snapshot.',
+        details: { target: options.target, stderr: fetched.stderr },
+      },
+    )
+  }
+
   // ---- 2. 预扫一次以决定还需问什么 ----
   // 先用"无副作用"的输入探测错误，避免交互不必要的问题
+  {
+    const fetchError = refreshTargetIfNeeded()
+    if (fetchError) {
+      output.result(fetchError)
+      return exitFor(fetchError)
+    }
+  }
+
   const probe = buildPRPlan({
     cwd,
     source,
@@ -104,6 +145,11 @@ export async function runPRCommand(options: PRCommandOptions): Promise<number> {
         'Select target branch',
         targets.map(b => ({ label: b, value: b })),
       )
+      const fetchError = refreshTargetIfNeeded()
+      if (fetchError) {
+        output.result(fetchError)
+        return exitFor(fetchError)
+      }
     }
     else {
       // 其他错误在交互模式下也直接报（参数错误不该靠对话掩盖）
@@ -148,6 +194,7 @@ export async function runPRCommand(options: PRCommandOptions): Promise<number> {
   //
   // 关键约束：`--json --no-push` 是一次纯查询，不应该顺手建 worktree、
   // 建分支或改 HEAD。要预演冲突必须显式给 --merge-branch / --worktree。
+  // 默认会 fetch origin/<target> 以刷新 remote-tracking ref；`--no-fetch` 可关掉。
   // --worktree 隐含 --merge-branch（没有 merge 分支就没有可预演的目录）
   const mergeBranch = options.mergeBranch ?? (options.worktree === true)
   const finalInput: BuildPRPlanInput = {
@@ -166,14 +213,22 @@ export async function runPRCommand(options: PRCommandOptions): Promise<number> {
     workitem: options.workitem,
   }
 
+  {
+    const fetchError = refreshTargetIfNeeded()
+    if (fetchError) {
+      output.result(fetchError)
+      return exitFor(fetchError)
+    }
+  }
+
   const plan = buildPRPlan(finalInput)
   if (isPlanError(plan)) {
     output.result(plan)
     return exitFor(plan)
   }
 
-  // gate 收集到的 warning 合并进 plan
-  plan.warnings.push(...gate.warnings)
+  // gate / fetch 收集到的 warning 合并进 plan
+  plan.warnings.push(...gate.warnings, ...fetchWarnings)
 
   // 把计划先告诉用户（人类模式）
   if (!output.json && !output.quiet) {
@@ -227,6 +282,8 @@ function exitFor(error: PlanError): number {
     WORKTREE_FAILED: 6,
     DIRTY_WORKTREE: 6,
     CONFLICT: 5,
+    FETCH_FAILED: 4,
+    ALREADY_MERGED: 4,
   }
   return map[error.code] ?? 1
 }

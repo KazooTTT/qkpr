@@ -62,6 +62,8 @@ function setup(): Repo {
   git('branch', '-M', 'main')
   git('remote', 'add', 'origin', 'git@github.com:KazooTTT/demo.git')
   git('remote', 'set-url', '--push', 'origin', join(root, 'remote.git'))
+  // origin 的展示 URL 仍是 GitHub（测 PR 链接），fetch 则改写到本地 bare remote。
+  git('config', `url.${join(root, 'remote.git')}.insteadOf`, 'git@github.com:KazooTTT/demo.git')
 
   return { root, cwd: realCwd, git }
 }
@@ -219,7 +221,10 @@ describe('qkpr pr --json（非 TTY）', () => {
     r.git('switch', '-c', 'feat/current')
     r.git('branch', 'feat/needle')
     r.git('branch', 'release/stable')
+    r.git('switch', '--quiet', 'feat/needle')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'feat: needle')
     r.git('push', '--quiet', 'origin', 'feat/needle')
+    r.git('switch', '--quiet', 'feat/current')
 
     const child = spawn(process.execPath, [TSX_CLI, ENTRY, 'pr', '-s', '--json', '--no-push', '--no-open', '--no-clipboard', '--no-merge-branch'], {
       cwd: r.cwd,
@@ -252,7 +257,7 @@ describe('qkpr pr --json（非 TTY）', () => {
     expect(status, stderr).toBe(0)
     expect(keys).toHaveLength(0)
     expect(parseJson(stdout)).toMatchObject({ ok: true, source: 'feat/needle', target: 'release/stable' })
-  }, 10000)
+  }, 30000)
 
   it('does not create any worktree or branch for a plain --json query', () => {
     const r = repo()
@@ -443,6 +448,113 @@ describe('qkpr pr --check 冲突退出码', () => {
   })
 })
 
+describe('qkpr pr fetch origin/<target>', () => {
+  function staleOriginMain(r: Repo): { stale: string, latest: string } {
+    r.git('push', '--quiet', 'origin', 'main')
+    refreshRemote(r, 'main')
+    const stale = r.git('rev-parse', 'origin/main')
+
+    r.git('checkout', '--quiet', 'main')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'main advanced on remote')
+    r.git('push', '--quiet', 'origin', 'main')
+    const latest = r.git('rev-parse', 'main')
+    // 不能在当前 worktree 占用 main 时 `branch --force main`
+    r.git('reset', '--hard', '--quiet', stale)
+    r.git('update-ref', 'refs/remotes/origin/main', stale)
+    return { stale, latest }
+  }
+
+  it('refreshes a stale origin/<target> before --check', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    const { latest } = staleOriginMain(r)
+    r.git('checkout', '--quiet', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--check'])
+
+    expect(out.status).toBe(0)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: true, conflict: false })
+    expect(r.git('rev-parse', 'origin/main')).toBe(latest)
+    const check = parseJson(out.stdout).steps.find((s: any) => s.kind === 'checkConflict')
+    expect(check).toMatchObject({ base: 'origin/main' })
+  })
+
+  it('refreshes a stale origin/<target> before --worktree --merge-branch', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    writeFileSync(join(r.cwd, 'b.txt'), 'b\n')
+    r.git('add', '.')
+    r.git('commit', '--quiet', '-m', 'feat: add b')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    const { latest } = staleOriginMain(r)
+    r.git('checkout', '--quiet', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--worktree', '--merge-branch', '--no-open', '--no-clipboard'])
+
+    expect(out.status).toBe(0)
+    const json = parseJson(out.stdout)
+    expect(json.ok).toBe(true)
+    expect(r.git('rev-parse', 'origin/main')).toBe(latest)
+    const wtStep = json.steps.find((s: any) => s.kind === 'createWorktree')
+    expect(wtStep).toMatchObject({ base: 'origin/main' })
+    const mergeBase = execFileSync('git', ['rev-parse', 'HEAD~1'], {
+      cwd: wtStep.path,
+      encoding: 'utf8',
+    }).trim()
+    // merge commit 的第一父提交应是刷新后的 origin/main，而不是过期快照
+    expect(mergeBase).toBe(latest)
+  })
+
+  it('skips the remote fetch when --no-fetch is set', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    const { stale } = staleOriginMain(r)
+    r.git('checkout', '--quiet', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--check', '--no-fetch'])
+
+    expect(out.status).toBe(0)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: true, conflict: false })
+    expect(r.git('rev-parse', 'origin/main')).toBe(stale)
+  })
+
+  it('exits 4 with FETCH_FAILED when origin cannot be fetched', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    r.git('config', '--unset-all', `url.${join(r.root, 'remote.git')}.insteadOf`)
+    r.git('remote', 'set-url', 'origin', join(r.root, 'missing.git'))
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--check'])
+
+    expect(out.status).toBe(4)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: false, code: 'FETCH_FAILED' })
+  })
+
+  it('exits 4 with ALREADY_MERGED when source is already on refreshed origin/<target>', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    r.git('push', '--quiet', 'origin', 'feat/x')
+    r.git('checkout', '--quiet', 'main')
+    r.git('merge', '--quiet', '--no-edit', 'feat/x')
+    r.git('push', '--quiet', 'origin', 'main')
+    refreshRemote(r, 'main', 'feat/x')
+    r.git('checkout', '--quiet', 'feat/x')
+
+    const out = run(r.cwd, ['pr', 'main', '--json', '--no-push', '--worktree', '--merge-branch'])
+
+    expect(out.status).toBe(4)
+    expect(parseJson(out.stdout)).toMatchObject({ ok: false, code: 'ALREADY_MERGED' })
+    expect(r.git('for-each-ref', '--format=%(refname:short)', 'refs/heads')).not.toContain('merge/feat-x-to-main')
+  })
+})
+
 describe('qkpr branches --json', () => {
   it('lists branches with their pushed state', () => {
     const r = repo()
@@ -531,6 +643,7 @@ describe('qkpr skill', () => {
     expect(out.status).toBe(0)
     expect(out.stdout).toContain('name: qkpr')
     expect(out.stdout).toContain('--no-push')
+    expect(out.stdout).toContain('--no-fetch')
     expect(out.stdout).toContain('npx qkpr@latest')
   })
 

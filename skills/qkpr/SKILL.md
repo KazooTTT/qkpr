@@ -33,6 +33,9 @@ npm i -g qkpr        # or: pnpm add -g qkpr
 
 `--json` is a **pure query** unless you also pass `--merge-branch` / `--worktree`.
 It creates no branch, no worktree, and does not change HEAD.
+By default qkpr fetches `origin/<target>` first so conflict checks and commit
+summaries are not based on a stale remote-tracking snapshot. Pass `--no-fetch`
+to skip that refresh (offline / last-known refs).
 
 ```bash
 npx qkpr@latest pr main --json --no-push
@@ -117,7 +120,8 @@ stay inside the worktree so a human (or you) can resolve them there.
 npx qkpr@latest pr main --json --no-push --check
 ```
 
-Uses `git merge-tree`. Creates nothing, changes nothing.
+Uses `git merge-tree`. Creates no branch or worktree and does not change HEAD.
+Still fetches `origin/<target>` unless `--no-fetch` is set.
 
 - clean → `{ "ok": true, "conflict": false }`, exit 0
 - conflicts → `{ "ok": true, "conflict": true, "conflictFiles": ["a.txt"] }`, exit **5**
@@ -167,14 +171,14 @@ Branch on the exit code, not on parsing prose.
 | 1 | Unclassified error | unexpected failure |
 | 2 | Usage error | unknown flag, bad argument |
 | 3 | Confirmation required | running non-interactively without a needed value |
-| 4 | Precondition failed | not a repo, no remote, branch not found, `--no-push` but branch absent |
+| 4 | Precondition failed | not a repo, no remote, branch not found, `--no-push` but branch absent, fetch failed, source already merged |
 | 5 | Conflict detected | `--check` / `--worktree` found conflicts |
 | 6 | Worktree problem | dirty worktree, could not create/remove |
 
 Error `code` values: `NOT_A_REPO`, `NO_REMOTE`, `UNPARSEABLE_REMOTE`, `SOURCE_NOT_FOUND`,
 `TARGET_NOT_FOUND`, `SAME_BRANCH`, `BRANCH_NOT_PUSHED`, `DETACHED_HEAD`,
 `CONFIRMATION_REQUIRED`, `WORKTREE_OCCUPIED`, `WORKTREE_FAILED`, `DIRTY_WORKTREE`,
-`CONFLICT`, `GIT_FAILED`, `USAGE`.
+`CONFLICT`, `GIT_FAILED`, `FETCH_FAILED`, `ALREADY_MERGED`, `USAGE`.
 
 ---
 
@@ -192,6 +196,7 @@ Error `code` values: `NOT_A_REPO`, `NO_REMOTE`, `UNPARSEABLE_REMOTE`, `SOURCE_NO
 | `--worktree[=<path>]` | do the merge preview in an isolated worktree |
 | `--merge-branch[=<name>]` | create the merge branch |
 | `--check` | conflict detection only (`git merge-tree`) |
+| `--fetch` / `--no-fetch` | refresh `origin/<target>` before planning (default on); `--no-fetch` keeps the last-known snapshot |
 | `--inplace` | legacy: checkout the merge branch in the current worktree (destructive) |
 | `-w`, `--workitem <id>` | inject a Feishu workitem reference (`resolve M-<id>`) |
 

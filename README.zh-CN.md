@@ -46,6 +46,9 @@ npx qkpr@latest pr main --json --no-push --worktree
 # 只检测冲突，零副作用，有冲突时 exit 5
 npx qkpr@latest pr main --json --no-push --check
 
+# 同上，但跳过 fetch origin/<target>（离线 / 使用本地最后一次快照）
+npx qkpr@latest pr main --json --no-push --check --no-fetch
+
 # 列分支（含是否已推送）
 npx qkpr@latest branches --json
 ```
@@ -74,7 +77,7 @@ npx qkpr@latest skill --dir ~/.claude/skills/qkpr
 | 0 | 成功 |
 | 2 | 用法错误（未知 flag） |
 | 3 | 非交互下缺少必须的确认（比如没给 target） |
-| 4 | 前置条件不满足（非仓库 / 无 remote / 分支不存在） |
+| 4 | 前置条件不满足（非仓库 / 无 remote / 分支不存在 / fetch 失败 / 源分支已合入） |
 | 5 | 检测到冲突 |
 | 6 | worktree 有问题（脏目录 / 无法创建或删除） |
 

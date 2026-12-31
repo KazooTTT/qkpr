@@ -4,6 +4,7 @@ import {
   getBranchNames,
   getCommitsBetween,
   getGitInfo,
+  isAncestor,
   isBranchPushed,
   isWorktreeDirty,
   refExists,
@@ -56,6 +57,8 @@ export interface BuildPRPlanInput {
  * - 缺 target 且未指定 → CONFIRMATION_REQUIRED（不是默认 main）。
  * - worktree 模式下绝不产生 checkoutInPlace / resetInPlace。
  * - merge 分支基于 origin/<target>，而不是可能过期的本地 target。
+ * - 若 source 已是 baseRef 的祖先，返回 ALREADY_MERGED。
+ * - commit summary 相对 baseRef 计算，而不是可能落后的本地 target。
  */
 export function buildPRPlan(input: BuildPRPlanInput): PRPlan | PlanError {
   const { cwd } = input
@@ -112,6 +115,21 @@ export function buildPRPlan(input: BuildPRPlanInput): PRPlan | PlanError {
   const warnings: string[] = []
   const steps: PRPlan['steps'] = []
 
+  // merge / --check / commit summary 都基于 origin/<target>（若存在），而不是可能过期的本地 target。
+  // 调用方应在进入本函数前刷新 origin/<target>；本函数本身保持只读。
+  const baseRef = pickBaseRef(cwd, target, warnings)
+
+  if (isAncestor(source, baseRef, cwd)) {
+    return planError(
+      'ALREADY_MERGED',
+      `Branch '${source}' is already contained in '${baseRef}'.`,
+      {
+        hint: `Nothing to merge into '${target}'. Pick a different source, or pass --no-fetch to inspect the last-known snapshot.`,
+        details: { source, target, baseRef },
+      },
+    )
+  }
+
   // ---- push ----
   const alreadyPushed = gitInfo.isGitRepo && branches.includes(source) && isSourceOnOrigin(cwd, source)
   if (!alreadyPushed) {
@@ -146,12 +164,11 @@ export function buildPRPlan(input: BuildPRPlanInput): PRPlan | PlanError {
 
   // ---- url / message ----
   const url = generatePRUrl(parsed, source, target)
-  const commits = getCommitsBetween(target, source, cwd)
+  const commits = getCommitsBetween(baseRef, source, cwd)
   const message = generatePRMessage(source, target, commits, workitemId)
   const mergeBranchName = generateMergeBranchName(source, target)
 
   // ---- merge 预演 ----
-  const baseRef = pickBaseRef(cwd, target, warnings)
 
   if (input.check) {
     // --check：完全无副作用，也不创建 worktree
