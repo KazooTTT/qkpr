@@ -46,6 +46,9 @@ npx qkpr@latest pr main --json --no-push --worktree
 # Conflict detection only, zero side effects, exit 5 on conflict
 npx qkpr@latest pr main --json --no-push --check
 
+# Same flows, but skip fetching origin/<target> (offline / last-known refs)
+npx qkpr@latest pr main --json --no-push --check --no-fetch
+
 # List branches with their pushed state
 npx qkpr@latest branches --json
 ```
@@ -58,7 +61,7 @@ Branch on the exit code, never parse prose.
 | 0 | Success |
 | 2 | Usage error (unknown flag) |
 | 3 | Confirmation required but running non-interactively (e.g. missing target) |
-| 4 | Precondition failed (not a repo / no remote / branch not found) |
+| 4 | Precondition failed (not a repo / no remote / branch not found / fetch failed / already merged) |
 | 5 | Conflict detected |
 | 6 | Worktree problem (dirty, could not create/remove) |
 

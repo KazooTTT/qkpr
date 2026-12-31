@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process'
 
 /**
- * 所有 Git 只读查询的统一入口。
+ * Git 查询与少量 ref 刷新的统一入口。
  *
  * 设计约束：
  * - 只用 execFileSync（参数数组），绝不拼 shell 字符串 —— 分支名带空格/特殊字符时安全。
  * - 全部接受 cwd，便于测试与 worktree 模式。
  * - 失败一律返回"空值"，不抛异常；需要区分的错误由上层（plan）判断。
+ * - `refreshRemoteTargetBranch` 会更新 `refs/remotes/origin/<target>`，调用方负责决定何时 fetch。
  */
 
 export interface GitInfo {
@@ -229,12 +230,38 @@ export function getRepoName(cwd = process.cwd()): string {
   return top.split('/').filter(Boolean).pop() ?? 'repo'
 }
 
-/** 两个 ref 之间的提交摘要（`- subject` 形式） */
-export function getCommitsBetween(target: string, source: string, cwd = process.cwd()): string[] {
-  const out = tryGit(['log', '--pretty=format:- %s', `${target}..${source}`], cwd)
+/** 两个 ref 之间的提交摘要（`- subject` 形式）。`base` 应为已解析的基线，例如 origin/<target>。 */
+export function getCommitsBetween(base: string, source: string, cwd = process.cwd()): string[] {
+  const out = tryGit(['log', '--pretty=format:- %s', `${base}..${source}`], cwd)
   if (!out)
     return []
   return out.split('\n').map(l => l.trim()).filter(Boolean)
+}
+
+/**
+ * 刷新 `refs/remotes/origin/<target>`，使后续冲突检测 / merge 分支基于远端最新提交。
+ *
+ * 等价于：`git fetch origin refs/heads/<target>:refs/remotes/origin/<target>`
+ */
+export function refreshRemoteTargetBranch(target: string, cwd = process.cwd()): { ok: boolean, stderr: string } {
+  const result = runGit(
+    ['fetch', '--quiet', 'origin', `refs/heads/${target}:refs/remotes/origin/${target}`],
+    cwd,
+  )
+  return { ok: result.ok, stderr: result.stderr }
+}
+
+/** fetch 失败是否因为远端根本没有这个分支（本地-only target 的合法情形） */
+export function isMissingRemoteRefError(stderr: string): boolean {
+  return /could(?:n't| not) find remote ref/i.test(stderr)
+}
+
+/**
+ * `ancestor` 是否已经包含在 `descendant` 中（含两者指向同一 commit）。
+ * 对应 `git merge-base --is-ancestor <ancestor> <descendant>`。
+ */
+export function isAncestor(ancestor: string, descendant: string, cwd = process.cwd()): boolean {
+  return runGit(['merge-base', '--is-ancestor', ancestor, descendant], cwd).ok
 }
 
 /** 执行一个会产生副作用的 git 命令，返回是否成功 */

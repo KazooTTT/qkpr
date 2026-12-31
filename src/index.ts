@@ -869,6 +869,15 @@ function buildCli(): unknown {
             type: 'boolean',
             default: false,
           })
+          .option('fetch', {
+            describe: 'Fetch origin/<target> before planning (default)',
+            type: 'boolean',
+            default: true,
+          })
+          .option('no-fetch', {
+            describe: 'Skip fetching origin/<target>; use the last-known local snapshot',
+            type: 'boolean',
+          })
       },
       async (argv) => {
         const legacySkip = argv.skip as boolean | undefined
@@ -900,6 +909,7 @@ function buildCli(): unknown {
           mergeBranch: argv.mergeBranch as boolean | undefined,
           check: (argv.check as boolean | undefined) || legacySkip || false,
           workitem: argv.workitem as string | boolean | undefined,
+          fetch: pickBool(argv.fetch, argv.noFetch ?? argv['no-fetch']) ?? true,
         }
 
         // --skip 旧语义是"跳过 merge 分支"，等价于 check=false + mergeBranch=false
@@ -1148,6 +1158,8 @@ catch (error) {
       WORKTREE_FAILED: 6,
       DIRTY_WORKTREE: 6,
       CONFLICT: 5,
+      FETCH_FAILED: 4,
+      ALREADY_MERGED: 4,
     }
     process.exitCode = map[code] ?? 1
   }

@@ -181,6 +181,43 @@ describe('buildPRPlan — push 决策', () => {
   })
 })
 
+describe('buildPRPlan — already merged / commit base', () => {
+  it('fails with ALREADY_MERGED when source is already contained in origin/<target>', () => {
+    const r = repo()
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'work')
+    pushBranch(r, 'feat/x')
+    r.git('checkout', '--quiet', 'main')
+    r.git('merge', '--quiet', '--no-edit', 'feat/x')
+    pushBranch(r, 'main')
+    refreshRemote(r, 'main', 'feat/x')
+    r.git('checkout', '--quiet', 'feat/x')
+
+    const plan = buildPRPlan({ cwd: r.cwd, source: 'feat/x', target: 'main', push: false, worktree: false, mergeBranch: false, check: false })
+
+    expectError(plan, 'ALREADY_MERGED')
+    expect((plan as { details?: { baseRef?: string } }).details?.baseRef).toBe('origin/main')
+  })
+
+  it('computes the commit summary against origin/<target>, not a stale local target', () => {
+    const r = repo()
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'main: already on origin')
+    pushBranch(r, 'main')
+    refreshRemote(r, 'main')
+
+    r.git('checkout', '--quiet', '-b', 'feat/x')
+    r.git('commit', '--quiet', '--allow-empty', '-m', 'feat: only on source')
+    pushBranch(r, 'feat/x')
+    r.git('branch', '--force', 'main', 'origin/main~1')
+
+    const plan = buildPRPlan({ cwd: r.cwd, source: 'feat/x', target: 'main', push: false, worktree: false, mergeBranch: false, check: false }) as PRPlan
+
+    expect(plan.ok).toBe(true)
+    expect(plan.commits).toEqual(['- feat: only on source'])
+    expect(plan.commits.join('\n')).not.toContain('main: already on origin')
+  })
+})
+
 describe('buildPRPlan — 输出内容', () => {
   it('builds a GitHub compare URL and a commit summary', () => {
     const r = repo()
